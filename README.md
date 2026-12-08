@@ -11,6 +11,7 @@ network, then downloads and unpacks each file straight into
 
 ## Features
 - Streaming extraction of **ZIP / ZIP64** and **7z** (LZMA, LZMA2, BZip2, Deflate…)
+- **RAR is not supported** — the engine only reads ZIP and 7z archives
 - HTTP Range-based random access with parallel block prefetching and a disk cache
 - Download queue with configurable simultaneous downloads, cancel and retry
 - Built-in browser with a **basic ad blocker** and a **‹ back button** so redirects

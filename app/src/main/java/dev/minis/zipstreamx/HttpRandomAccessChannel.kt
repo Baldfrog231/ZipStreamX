@@ -31,7 +31,9 @@ class HttpRandomAccessChannel(
 ) : SeekableByteChannel {
 
     companion object {
-        private const val BLOCK = 64 * 1024
+        // 1 MiB blocks: with GB-sized archives, per-request latency dominates;
+        // bigger blocks mean 16x fewer HTTP round trips for sequential 7z reads.
+        private const val BLOCK = 1024 * 1024
         val defaultClient: OkHttpClient = OkHttpClient.Builder()
             .followRedirects(true)
             .followSslRedirects(true)

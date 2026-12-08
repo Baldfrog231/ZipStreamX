@@ -1,7 +1,6 @@
 package dev.minis.zipstreamx
 
 import android.Manifest
-import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,16 +9,18 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.text.format.Formatter
-import android.view.View
+import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import dev.minis.zipstreamx.databinding.ActivityMainBinding
+import dev.minis.zipstreamx.databinding.DialogChooseFilesBinding
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -147,16 +148,36 @@ class MainActivity : AppCompatActivity() {
 
     private suspend fun pickEntries(name: String, entries: List<Pair<String, Long>>): Set<String>? =
         suspendCancellableCoroutine { cont ->
-            val checked = BooleanArray(entries.size) { true }
-            val labels = entries.map { (n, s) -> "$n  (${Formatter.formatFileSize(this, s)})" }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle(name)
-                .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
-                .setPositiveButton("Download") { _, _ ->
-                    cont.resume(entries.filterIndexed { i, _ -> checked[i] }.map { it.first }.toSet())
-                }
-                .setNegativeButton("Cancel") { _, _ -> cont.resume(null) }
-                .setOnCancelListener { cont.resume(null) }
-                .show()
+            val sheet = com.google.android.material.bottomsheet.BottomSheetDialog(this)
+            val b = DialogChooseFilesBinding.inflate(layoutInflater)
+            sheet.setContentView(b.root)
+            val metrics = resources.displayMetrics
+            b.root.layoutParams = android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (metrics.heightPixels * 0.78).toInt(),
+            )
+            lateinit var adapter: ChooseFilesAdapter
+            fun updateSummary() {
+                b.summary.text = getString(
+                    R.string.choose_files_summary,
+                    adapter.selected.size,
+                    adapter.entries.size,
+                    Formatter.formatFileSize(this, adapter.selectedSize()),
+                )
+            }
+            adapter = ChooseFilesAdapter(entries) { updateSummary() }
+            b.filesList.layoutManager = LinearLayoutManager(this)
+            b.filesList.adapter = adapter
+            b.searchInput.doAfterTextChanged { adapter.filter(it?.toString().orEmpty()) }
+            b.selectAll.setOnClickListener { adapter.selectAll() }
+            b.selectNone.setOnClickListener { adapter.selectNone() }
+            b.downloadSelected.setOnClickListener {
+                val chosen = adapter.selected.toSet()
+                sheet.dismiss()
+                cont.resume(chosen)
+            }
+            sheet.setOnCancelListener { if (cont.isActive) cont.resume(null) }
+            updateSummary()
+            sheet.show()
         }
 }

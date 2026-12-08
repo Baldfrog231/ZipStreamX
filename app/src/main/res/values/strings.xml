@@ -10,6 +10,12 @@
     <string name="browser_title">Browser</string>
     <string name="go">Go</string>
     <string name="toggle_adblock">Toggle ad blocker</string>
+    <string name="choose_files_title">Choose files</string>
+    <string name="search_files">Search files</string>
+    <string name="select_all">Select all</string>
+    <string name="none">None</string>
+    <string name="download_selected">Download selected</string>
+    <string name="choose_files_summary">%1$d of %2$d selected · %3$s</string>
     <string name="back">Back</string>
     <string name="paste_links">Paste your links</string>
     <string name="one_link_per_line">One link per line</string>

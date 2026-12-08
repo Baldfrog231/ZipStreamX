@@ -70,11 +70,11 @@ class BrowserActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                binding.addressBar.setText(url)
+                if (url != "about:blank") binding.addressBar.setText(url)
             }
 
             override fun onPageFinished(view: WebView, url: String) {
-                binding.addressBar.setText(url)
+                if (url != "about:blank") binding.addressBar.setText(url)
                 updateNav()
             }
         }
@@ -135,8 +135,17 @@ class BrowserActivity : AppCompatActivity() {
         })
 
         val initial = intent.getStringExtra("url")?.takeIf { it.startsWith("http") }
-            ?: "https://www.google.com"
-        web.loadUrl(initial)
+        if (initial != null) {
+            web.loadUrl(initial)
+        } else {
+            // Blank start: focus the URL bar so a link can be pasted right away.
+            web.loadUrl("about:blank")
+            binding.addressBar.post {
+                binding.addressBar.requestFocus()
+                getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                    ?.showSoftInput(binding.addressBar, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
     }
 
     private fun updateAdblockButton() {

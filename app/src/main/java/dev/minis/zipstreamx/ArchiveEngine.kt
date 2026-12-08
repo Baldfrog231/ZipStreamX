@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.zip.ZipFile
 
@@ -57,8 +58,12 @@ class ArchiveEngine(
     }
 
     companion object {
-        /** Lists ZIP entries via the central directory only (a few range requests). Null if not a ZIP. */
-        fun listZipEntries(
+        /**
+         * Lists archive entries by reading only the archive index.
+         * ZIP: central directory. 7z: decoded header (no file data is decompressed).
+         * Null when the archive is unreadable or encrypted.
+         */
+        fun listEntries(
             url: String,
             cacheDir: File,
             headers: Map<String, String>,
@@ -71,21 +76,47 @@ class ArchiveEngine(
                 HttpRandomAccessChannel(url, cache, headers = headers, connections = connections).use { channel ->
                     val magic = ByteArray(6)
                     channel.read(ByteBuffer.wrap(magic))
-                    if (Format.sniff(magic) != Format.ZIP) return null
-                    ZipFile.builder().setSeekableByteChannel(channel).get().use { zip ->
-                        val out = mutableListOf<Pair<String, Long>>()
-                        val entries = zip.entries
-                        while (entries.hasMoreElements()) {
-                            val entry = entries.nextElement()
-                            if (!entry.isDirectory) out += entry.name to entry.size
-                        }
-                        out
+                    channel.position(0)
+                    when (Format.sniff(magic)) {
+                        Format.ZIP -> listZip(channel)
+                        Format.SEVEN_Z -> listSevenZ(channel)
+                        null -> null
                     }
                 }
             } catch (e: Exception) {
                 null
             } finally {
                 cache.delete()
+            }
+        }
+
+        private fun listZip(channel: HttpRandomAccessChannel): List<Pair<String, Long>> =
+            ZipFile.builder().setSeekableByteChannel(channel).get().use { zip ->
+                val out = mutableListOf<Pair<String, Long>>()
+                val entries = zip.entries
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (!entry.isDirectory) out += entry.name to entry.size
+                }
+                out
+            }
+
+        /**
+         * SevenZFile decodes the whole header in its constructor; the parsed entries sit in
+         * the package-private Archive.files array. Reading them there lists the archive
+         * without decompressing a single file's data.
+         */
+        private fun listSevenZ(channel: HttpRandomAccessChannel): List<Pair<String, Long>>? {
+            SevenZFile.builder().setSeekableByteChannel(channel).get().use { sevenZ ->
+                val archiveField = SevenZFile::class.java.getDeclaredField("archive")
+                archiveField.isAccessible = true
+                val archive = archiveField.get(sevenZ) ?: return null
+                val filesField = archive.javaClass.getDeclaredField("files")
+                filesField.isAccessible = true
+                val files = filesField.get(archive) as? Array<*> ?: return null
+                return files.filterIsInstance<SevenZArchiveEntry>()
+                    .filter { !it.isDirectory }
+                    .map { it.name.replace('\\', '/') to it.size }
             }
         }
     }

@@ -16,6 +16,7 @@ data class QueueJob(
     val message: String = "Queued",
     val filesTotal: Int = 0,
     val filesDone: Int = 0,
+    val filesFailed: Int = 0,
     val currentFile: String = "",
     val currentWritten: Long = 0,
     val currentSize: Long = 0,
@@ -76,6 +77,15 @@ object DownloadQueue {
         persistHistory()
     }
 
+    /** Deletes a finished (or failed) job from the list and history. */
+    fun remove(id: Long) {
+        synchronized(lock) {
+            _jobs.value = _jobs.value.filterNot { it.id == id }
+            cancelFlags.remove(id)
+        }
+        persistHistory()
+    }
+
     fun isCancelled(id: Long): Boolean = cancelFlags[id]?.get() ?: true
 
     fun message(id: Long, text: String) = update(id) { it.copy(message = text) }
@@ -87,8 +97,19 @@ object DownloadQueue {
     }
 
     fun entryFinished(id: Long, ok: Boolean) = update(id) {
-        it.copy(filesDone = it.filesDone + if (ok) 1 else 0)
+        if (ok) it.copy(filesDone = it.filesDone + 1)
+        else it.copy(filesFailed = it.filesFailed + 1)
     }
+
+    fun entryFailed(id: Long, name: String, reason: String) = update(id) {
+        it.copy(
+            filesFailed = it.filesFailed + 1,
+            error = reason,
+            message = "Failed $name: $reason",
+        )
+    }
+
+    fun get(id: Long): QueueJob? = _jobs.value.firstOrNull { it.id == id }
 
     fun finish(id: Long, status: JobStatus, message: String, error: String? = null) {
         update(id) { it.copy(status = status, message = message, error = error) }
@@ -127,6 +148,7 @@ object DownloadQueue {
                 message = o.optString("message"),
                 filesTotal = o.optInt("filesTotal"),
                 filesDone = o.optInt("filesDone"),
+                filesFailed = o.optInt("filesFailed"),
                 error = o.optString("error").ifEmpty { null },
             )
         }
@@ -151,6 +173,7 @@ object DownloadQueue {
                 put("message", job.message)
                 put("filesTotal", job.filesTotal)
                 put("filesDone", job.filesDone)
+                put("filesFailed", job.filesFailed)
                 put("error", job.error ?: "")
             })
         }

@@ -140,8 +140,7 @@ class DownloadService : Service() {
                     }
 
                     override fun onEntryFailed(name: String, reason: String) {
-                        DownloadQueue.entryFinished(id, false)
-                        DownloadQueue.message(id, "Failed $name: $reason")
+                        DownloadQueue.entryFailed(id, name, reason)
                     }
 
                     override fun onError(message: String) = DownloadQueue.message(id, message)
@@ -152,10 +151,16 @@ class DownloadService : Service() {
                 options = options,
             )
             engine.run()
-            if (DownloadQueue.isCancelled(id)) {
-                DownloadQueue.finish(id, JobStatus.CANCELLED, "Cancelled")
-            } else {
-                DownloadQueue.finish(id, JobStatus.DONE, "Done")
+            val state = DownloadQueue.get(id)
+            when {
+                DownloadQueue.isCancelled(id) ->
+                    DownloadQueue.finish(id, JobStatus.CANCELLED, "Cancelled")
+                state != null && state.filesFailed > 0 && state.filesDone == 0 ->
+                    DownloadQueue.finish(
+                        id, JobStatus.FAILED,
+                        "Failed", state.error ?: "All files failed",
+                    )
+                else -> DownloadQueue.finish(id, JobStatus.DONE, "Done")
             }
         } catch (e: CancellationException) {
             DownloadQueue.finish(id, JobStatus.CANCELLED, "Cancelled")

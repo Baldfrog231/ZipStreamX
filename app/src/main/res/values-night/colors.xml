@@ -9,4 +9,6 @@
     <color name="text_secondary">#9AA1B5</color>
     <color name="chip">#1E2540</color>
     <color name="on_brand">#FFFFFF</color>
+    <color name="error">#FF8A80</color>
+    <color name="error_bg">#2A1517</color>
 </resources>

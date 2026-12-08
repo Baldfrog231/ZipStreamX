@@ -9,5 +9,7 @@
     <color name="text_secondary">#5A6072</color>
     <color name="chip">#EDEAFE</color>
     <color name="on_brand">#FFFFFF</color>
+    <color name="error">#B3261E</color>
+    <color name="error_bg">#FDECEA</color>
     <color name="ic_launcher_background">#2078D2</color>
 </resources>

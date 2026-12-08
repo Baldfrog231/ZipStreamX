@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     private val adapter = QueueAdapter(
         onCancel = { DownloadService.cancel(this, it) },
         onRetry = { DownloadService.retry(this, it) },
+        onDelete = { DownloadQueue.remove(it) },
     )
 
     private val notificationPermission =
@@ -139,10 +140,10 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_SHORT,
                 ).show()
                 val entries = withContext(Dispatchers.IO) {
-                    ArchiveEngine.listZipEntries(url, cacheDir, Prefs.parseHeaders(), Prefs.parallelConnections)
+                    ArchiveEngine.listEntries(url, cacheDir, Prefs.parseHeaders(), Prefs.parallelConnections)
                 }
                 if (entries.isNullOrEmpty()) {
-                    // 7z (or unreadable list): keep every file.
+                    // Unreadable or encrypted index: keep every file.
                     enqueue(url)
                     continue
                 }

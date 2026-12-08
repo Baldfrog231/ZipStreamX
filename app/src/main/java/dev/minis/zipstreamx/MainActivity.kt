@@ -131,7 +131,13 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             for (url in urls) {
                 val name = DownloadQueue.archiveName(url)
-                Toast.makeText(this@MainActivity, "Reading $name…", Toast.LENGTH_SHORT).show()
+                val fileName = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                    .ifBlank { name }
+                Toast.makeText(
+                    this@MainActivity,
+                    "Reading file list of $fileName…",
+                    Toast.LENGTH_SHORT,
+                ).show()
                 val entries = withContext(Dispatchers.IO) {
                     ArchiveEngine.listZipEntries(url, cacheDir, Prefs.parseHeaders(), Prefs.parallelConnections)
                 }

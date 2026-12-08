@@ -317,6 +317,18 @@
                     <TextView
                         style="@style/CardBodyText"
                         android:text="@string/about_text" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Project -->
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <LinearLayout style="@style/CardBody">
+
+                    <TextView style="@style/CardTitle" android:text="@string/project" />
 
                     <TextView
                         android:id="@+id/aboutRepo"

@@ -9,6 +9,7 @@
     <string name="settings">Settings</string>
     <string name="browser_title">Browser</string>
     <string name="go">Go</string>
+    <string name="toggle_adblock">Toggle ad blocker</string>
     <string name="back">Back</string>
     <string name="paste_links">Paste your links</string>
     <string name="one_link_per_line">One link per line</string>
@@ -46,6 +47,7 @@
     <string name="every_link_folder">Every link gets its own folder:</string>
     <string name="destination_path">Download/ZipStream/&lt;zip name&gt;/</string>
     <string name="about">About</string>
+    <string name="project">Project</string>
     <string name="about_repo">https://github.com/Baldfrog231/ZipStreamX</string>
     <string name="about_text">ZipStream 1.0 · streams ZIP and 7z archives without saving the archive itself.\nFile picker lists ZIP contents before downloading; for 7z all files are queued.</string>
 </resources>

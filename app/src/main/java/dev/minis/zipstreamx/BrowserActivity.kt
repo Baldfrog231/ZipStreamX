@@ -28,6 +28,7 @@ import dev.minis.zipstreamx.databinding.ActivityBrowserBinding
 class BrowserActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityBrowserBinding
+    private var adblockEnabled = true
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,7 +55,7 @@ class BrowserActivity : AppCompatActivity() {
 
         web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                if (AdBlocker.shouldBlock(request.url.toString())) AdBlocker.emptyResponse() else null
+                if (adblockEnabled && AdBlocker.shouldBlock(request.url.toString())) AdBlocker.emptyResponse() else null
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
@@ -99,10 +100,24 @@ class BrowserActivity : AppCompatActivity() {
             )
         }
 
-        binding.toolbar.setNavigationOnClickListener { goBack() }
+        binding.toolbar.setNavigationOnClickListener { finish() }
         binding.backButton.setOnClickListener { if (web.canGoBack()) web.goBack() else finish() }
         binding.forwardButton.setOnClickListener { if (web.canGoForward()) web.goForward() }
         binding.reloadButton.setOnClickListener { web.reload() }
+
+        adblockEnabled = Prefs.adblockEnabled
+        updateAdblockButton()
+        binding.adblockButton.setOnClickListener {
+            adblockEnabled = !adblockEnabled
+            Prefs.adblockEnabled = adblockEnabled
+            updateAdblockButton()
+            Toast.makeText(
+                this,
+                if (adblockEnabled) "Ad blocker on" else "Ad blocker off",
+                Toast.LENGTH_SHORT,
+            ).show()
+            web.reload()
+        }
 
         binding.addressBar.setOnEditorActionListener { _, actionId, event ->
             val go = actionId == EditorInfo.IME_ACTION_GO ||
@@ -122,6 +137,10 @@ class BrowserActivity : AppCompatActivity() {
         val initial = intent.getStringExtra("url")?.takeIf { it.startsWith("http") }
             ?: "https://www.google.com"
         web.loadUrl(initial)
+    }
+
+    private fun updateAdblockButton() {
+        binding.adblockButton.alpha = if (adblockEnabled) 1f else 0.35f
     }
 
     private fun loadFromAddressBar() {

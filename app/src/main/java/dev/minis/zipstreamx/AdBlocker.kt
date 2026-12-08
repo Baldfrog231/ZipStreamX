@@ -17,6 +17,7 @@ object AdBlocker {
                 .filter { it.isNotEmpty() && !it.startsWith("#") }
                 .toSet()
         }
+        android.util.Log.d("AdBlocker", "init: ${hosts.size} hosts")
     }
 
     fun shouldBlock(url: String): Boolean {

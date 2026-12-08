@@ -56,6 +56,10 @@ object Prefs {
         get() = sp.getBoolean("choose_files", false)
         set(value) { sp.edit().putBoolean("choose_files", value).apply() }
 
+    var adblockEnabled: Boolean
+        get() = sp.getBoolean("adblock_enabled", true)
+        set(value) { sp.edit().putBoolean("adblock_enabled", value).apply() }
+
     /** JSON array of finished queue jobs. */
     var history: String
         get() = sp.getString("history", "[]") ?: "[]"

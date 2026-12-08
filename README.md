@@ -2,6 +2,9 @@
 
 **Download what's inside an archive — not the archive.**
 
+[![Download APK](https://img.shields.io/badge/Download-APK-blue?style=for-the-badge&logo=android)](https://github.com/Baldfrog231/ZipStreamX/raw/main/ZipStreamX-debug.apk)
+**→ [Direct APK Download](https://github.com/Baldfrog231/ZipStreamX/raw/main/ZipStreamX-debug.apk)** (18 MB)
+
 Paste a link to a ZIP or 7z file. ZipStreamX reads only the archive's index over the
 network, then downloads and unpacks each file straight into
 `Download/ZipStream/<name>/`. The archive itself never touches your storage.

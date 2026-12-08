@@ -1,0 +1,162 @@
+package dev.minis.zipstreamx
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.StatFs
+import android.text.format.Formatter
+import android.view.View
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.LinearLayoutManager
+import dev.minis.zipstreamx.databinding.ActivityMainBinding
+import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private val adapter = QueueAdapter(
+        onCancel = { DownloadService.cancel(this, it) },
+        onRetry = { DownloadService.retry(this, it) },
+    )
+
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        binding.queueList.layoutManager = LinearLayoutManager(this)
+        binding.queueList.adapter = adapter
+
+        binding.browserButton.setOnClickListener { startActivity(Intent(this, BrowserActivity::class.java)) }
+        binding.settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        binding.linksLayout.setEndIconOnClickListener { pasteLinks() }
+        binding.chooseFilesSwitch.isChecked = Prefs.chooseFiles
+        binding.chooseFilesSwitch.setOnCheckedChangeListener { _, checked -> Prefs.chooseFiles = checked }
+        binding.addButton.setOnClickListener { addToQueue() }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                DownloadQueue.jobs.collect { jobs -> adapter.submit(jobs) }
+            }
+        }
+        DownloadQueue.restoreHistory()
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        intent.getStringExtra("url")?.takeIf { it.isNotBlank() }?.let { binding.linksInput.setText(it) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra("url")?.takeIf { it.isNotBlank() }?.let { binding.linksInput.setText(it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateFreeSpace()
+    }
+
+    private fun updateFreeSpace() {
+        try {
+            val stat = StatFs(Environment.getExternalStorageDirectory().path)
+            binding.freeSpace.text = "${Formatter.formatFileSize(this, stat.availableBytes)} free on your phone"
+        } catch (e: Exception) {
+            binding.freeSpace.text = ""
+        }
+    }
+
+    private fun pasteLinks() {
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        val text = clipboard?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(this)
+            ?.toString()
+        if (text.isNullOrBlank()) {
+            Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val current = binding.linksInput.text?.toString().orEmpty()
+        binding.linksInput.setText(if (current.isBlank()) text else current.trimEnd() + "\n" + text)
+    }
+
+    private fun addToQueue() {
+        val urls = binding.linksInput.text?.toString().orEmpty()
+            .lines().map { it.trim() }
+            .filter { it.startsWith("http://") || it.startsWith("https://") }
+            .distinct()
+        if (urls.isEmpty()) {
+            Toast.makeText(this, "Paste at least one http(s) link", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Prefs.wifiOnly && !Net.isWifi(this)) {
+            Toast.makeText(this, "Wi-Fi only is on — connect to Wi-Fi first", Toast.LENGTH_LONG).show()
+            return
+        }
+        binding.linksInput.setText("")
+        if (Prefs.chooseFiles) chooseThenEnqueue(urls) else urls.forEach { enqueue(it) }
+    }
+
+    private fun enqueue(url: String, selection: Set<String>? = null) {
+        DownloadQueue.add(url, selection)
+        DownloadService.kick(this)
+    }
+
+    private fun chooseThenEnqueue(urls: List<String>) {
+        lifecycleScope.launch {
+            for (url in urls) {
+                val name = DownloadQueue.archiveName(url)
+                Toast.makeText(this@MainActivity, "Reading $name…", Toast.LENGTH_SHORT).show()
+                val entries = withContext(Dispatchers.IO) {
+                    ArchiveEngine.listZipEntries(url, cacheDir, Prefs.parseHeaders(), Prefs.parallelConnections)
+                }
+                if (entries.isNullOrEmpty()) {
+                    // 7z (or unreadable list): keep every file.
+                    enqueue(url)
+                    continue
+                }
+                val chosen = pickEntries(name, entries)
+                if (chosen != null) enqueue(url, chosen)
+            }
+        }
+    }
+
+    private suspend fun pickEntries(name: String, entries: List<Pair<String, Long>>): Set<String>? =
+        suspendCancellableCoroutine { cont ->
+            val checked = BooleanArray(entries.size) { true }
+            val labels = entries.map { (n, s) -> "$n  (${Formatter.formatFileSize(this, s)})" }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle(name)
+                .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
+                .setPositiveButton("Download") { _, _ ->
+                    cont.resume(entries.filterIndexed { i, _ -> checked[i] }.map { it.first }.toSet())
+                }
+                .setNegativeButton("Cancel") { _, _ -> cont.resume(null) }
+                .setOnCancelListener { cont.resume(null) }
+                .show()
+        }
+}

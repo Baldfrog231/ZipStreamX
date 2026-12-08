@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ZipStream</string>
+    <string name="app_name_full">ZipStream</string>
+    <string name="app_tagline">Download what\'s inside — not the archive.</string>
+    <string name="url_hint">https://example.com/archive.zip or .7z</string>
+    <string name="download">Download</string>
+    <string name="open_browser">Open browser</string>
+    <string name="settings">Settings</string>
+    <string name="browser_title">Browser</string>
+    <string name="go">Go</string>
+    <string name="back">Back</string>
+    <string name="paste_links">Paste your links</string>
+    <string name="one_link_per_line">One link per line</string>
+    <string name="destination">Download/ZipStream/…</string>
+    <string name="choose_files">Let me choose which files to download</string>
+    <string name="add_to_queue">⬇  Add to queue</string>
+    <string name="empty_title">Stream archives straight to files</string>
+    <string name="empty_body">ZIP and 7z files are read remotely and only the files inside are saved. Use the browser to grab links from Pixeldrain, MediaFire and friends.</string>
+    <string name="no_downloads">Paste an archive link to start. ZIP and 7z are supported.</string>
+    <string name="download_channel">Downloads</string>
+    <string name="download_channel_desc">Archive download progress</string>
+    <string name="download_running">Downloading archive…</string>
+
+    <string name="appearance">Appearance</string>
+    <string name="system">System</string>
+    <string name="light">Light</string>
+    <string name="dark">Dark</string>
+    <string name="simultaneous_downloads">Simultaneous downloads</string>
+    <string name="simultaneous_desc">How many archives download at the same time. Each one also uses the parallel connections below, so keep the total reasonable.</string>
+    <string name="parallel_connections">Parallel connections</string>
+    <string name="parallel_desc">More connections download several parts of a file at once. Great when the server limits speed per connection.</string>
+    <string name="avoid_rate_limits">Avoid rate limits</string>
+    <string name="avoid_rate_limits_desc">Waits and retries when a host answers “slow down” (HTTP 429/503) instead of failing.</string>
+    <string name="wifi_only">Wi-Fi only</string>
+    <string name="wifi_only_desc">Refuse to start downloads on mobile data or other metered networks.</string>
+    <string name="check_free_space">Check free space first</string>
+    <string name="check_free_space_desc">Stops early if the extracted files won’t fit on your phone. Turn off if it wrongly refuses.</string>
+    <string name="skip_existing">Skip files already downloaded</string>
+    <string name="skip_existing_desc">Same name and size in the folder? Leave it alone.</string>
+    <string name="only_files_hint">Only files containing (optional)</string>
+    <string name="only_files_desc">Comma separated, e.g. .rpf, dlc</string>
+    <string name="custom_headers_hint">Custom headers (optional)</string>
+    <string name="custom_headers_desc">One per line as Name: value. Sent to the link’s host on every request.</string>
+    <string name="destination_title">Destination</string>
+    <string name="every_link_folder">Every link gets its own folder:</string>
+    <string name="destination_path">Download/ZipStream/&lt;zip name&gt;/</string>
+    <string name="about">About</string>
+    <string name="about_repo">https://github.com/Baldfrog231/ZipStreamX</string>
+    <string name="about_text">ZipStream 1.0 · streams ZIP and 7z archives without saving the archive itself.\nFile picker lists ZIP contents before downloading; for 7z all files are queued.</string>
+</resources>

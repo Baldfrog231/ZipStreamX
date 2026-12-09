@@ -20,6 +20,12 @@ data class QueueJob(
     val currentFile: String = "",
     val currentWritten: Long = 0,
     val currentSize: Long = 0,
+    /** Smoothed output speed while running (bytes/sec). */
+    val speedBps: Long = 0,
+    /** Cumulative bytes written across all entries of this job. */
+    val totalWritten: Long = 0,
+    /** Sum of entry sizes when known upfront (0 = unknown yet). */
+    val totalSize: Long = 0,
     val error: String? = null,
 )
 
@@ -28,6 +34,10 @@ object DownloadQueue {
     private val _jobs = MutableStateFlow<List<QueueJob>>(emptyList())
     val jobs: StateFlow<List<QueueJob>> = _jobs
     private val cancelFlags = ConcurrentHashMap<Long, AtomicBoolean>()
+
+    /** Per-job speed sampling state: last reported written in entry, its nanoTime, smoothed speed. */
+    private data class Sample(var written: Long, var timeNanos: Long, var speedBps: Double)
+    private val samples = ConcurrentHashMap<Long, Sample>()
     private val lock = Any()
     private var nextId = 1L
 
@@ -69,9 +79,14 @@ object DownloadQueue {
 
     fun retry(id: Long) {
         cancelFlags[id]?.set(false)
+        samples.remove(id)
         update(id) {
             if (it.status == JobStatus.FAILED || it.status == JobStatus.CANCELLED)
-                it.copy(status = JobStatus.QUEUED, message = "Queued", error = null)
+                it.copy(
+                    status = JobStatus.QUEUED, message = "Queued", error = null,
+                    speedBps = 0, totalWritten = 0, totalSize = 0,
+                    currentWritten = 0, currentSize = 0, currentFile = "",
+                )
             else it
         }
         persistHistory()
@@ -90,10 +105,44 @@ object DownloadQueue {
 
     fun message(id: Long, text: String) = update(id) { it.copy(message = text) }
 
-    fun entryStarted(id: Long) = update(id) { it.copy(filesTotal = it.filesTotal + 1) }
+    fun entryStarted(id: Long) {
+        samples[id] = Sample(0, System.nanoTime(), 0.0)
+        update(id) { it.copy(filesTotal = it.filesTotal + 1, speedBps = 0) }
+    }
 
-    fun progress(id: Long, file: String, written: Long, size: Long) = update(id) {
-        it.copy(currentFile = file, currentWritten = written, currentSize = size)
+    /** Exact total (sum of entry sizes) when the engine can compute it upfront. */
+    fun totals(id: Long, totalBytes: Long) {
+        if (totalBytes > 0) update(id) { it.copy(totalSize = totalBytes) }
+    }
+
+    fun progress(id: Long, file: String, written: Long, size: Long) {
+        // Speed = EMA of per-report deltas; totalWritten accumulates the same deltas.
+        val sample = samples.getOrPut(id) { Sample(written, System.nanoTime(), 0.0) }
+        var delta = 0L
+        var speed = sample.speedBps
+        synchronized(sample) {
+            if (written < sample.written) { // stream restarted: resync instead of negative delta
+                sample.written = written
+                sample.timeNanos = System.nanoTime()
+            }
+            delta = (written - sample.written).coerceAtLeast(0)
+            val now = System.nanoTime()
+            val dtSec = (now - sample.timeNanos) / 1_000_000_000.0
+            if (delta > 0 && dtSec > 0.05) {
+                val instant = delta / dtSec
+                speed = if (sample.speedBps <= 0.0) instant else sample.speedBps * 0.65 + instant * 0.35
+                sample.speedBps = speed
+                sample.timeNanos = now
+            }
+            if (written >= sample.written) sample.written = written
+        }
+        update(id) {
+            it.copy(
+                currentFile = file, currentWritten = written, currentSize = size,
+                speedBps = speed.toLong(),
+                totalWritten = it.totalWritten + delta,
+            )
+        }
     }
 
     fun entryFinished(id: Long, ok: Boolean) = update(id) {
@@ -112,7 +161,8 @@ object DownloadQueue {
     fun get(id: Long): QueueJob? = _jobs.value.firstOrNull { it.id == id }
 
     fun finish(id: Long, status: JobStatus, message: String, error: String? = null) {
-        update(id) { it.copy(status = status, message = message, error = error) }
+        samples.remove(id)
+        update(id) { it.copy(status = status, message = message, error = error, speedBps = 0) }
         persistHistory()
     }
 

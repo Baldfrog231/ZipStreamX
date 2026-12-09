@@ -101,6 +101,9 @@ class HttpRandomAccessChannel(
                             raf.write(buffer, 0, n)
                             offset += n
                         }
+                        if (offset != totalSize) {
+                            throw IOException("Short read: got $offset of $totalSize bytes")
+                        }
                     }
                     val blocks = ((totalSize + BLOCK - 1) / BLOCK).toInt()
                     for (b in 0 until blocks) loaded.set(b)
@@ -114,19 +117,40 @@ class HttpRandomAccessChannel(
         if (loaded.get(block)) return
         val start = block.toLong() * BLOCK
         val end = min(start + BLOCK, totalSize) - 1
-        try {
-            executeWithRetry(request("bytes=$start-$end")).use { response ->
-                if (response.code != 206) throw IOException("Range request failed: HTTP ${response.code}")
-                val bytes = response.body?.bytes() ?: ByteArray(0)
-                synchronized(writeLock) {
-                    if (!open) return
-                    raf.seek(start)
-                    raf.write(bytes)
-                    loaded.set(block)
+        val expected = (end - start + 1).toInt()
+        var attempt = 0
+        while (true) {
+            try {
+                executeWithRetry(request("bytes=$start-$end")).use { response ->
+                    if (response.code != 206) throw IOException("Range request failed: HTTP ${response.code}")
+                    // Integrity: only accept the exact range asked for. A short or
+                    // mis-ranged body would otherwise be cached as-is and decompress
+                    // into silently corrupt output.
+                    val range = response.header("Content-Range")
+                    if (range != null) {
+                        val m = Regex("""bytes (\d+)-(\d+)/""").find(range)
+                        if (m == null || m.groupValues[1].toLong() != start || m.groupValues[2].toLong() != end) {
+                            throw IOException("Bad Content-Range '$range' for bytes=$start-$end")
+                        }
+                    }
+                    val bytes = response.body?.bytes() ?: ByteArray(0)
+                    if (bytes.size != expected) {
+                        throw IOException("Short block $block: got ${bytes.size} of $expected bytes")
+                    }
+                    synchronized(writeLock) {
+                        if (!open) return
+                        raf.seek(start)
+                        raf.write(bytes)
+                        loaded.set(block)
+                    }
                 }
+                return
+            } catch (e: IOException) {
+                if (!open) return
+                if (attempt >= 2) throw e
+                attempt++
+                Thread.sleep(300L * attempt)
             }
-        } catch (e: IOException) {
-            if (open) throw e
         }
     }
 

@@ -33,6 +33,8 @@ class ArchiveEngine(
 ) {
 
     interface Callbacks {
+        /** Exact sum of wanted entry sizes, when computable upfront (0 = unknown). */
+        fun onTotals(totalBytes: Long) {}
         fun onEntryStarted(name: String, size: Long)
         fun onEntryProgress(name: String, written: Long, size: Long)
         fun onEntryFinished(name: String)
@@ -161,11 +163,14 @@ class ArchiveEngine(
 
     private fun extractZip(channel: HttpRandomAccessChannel) {
         ZipFile.builder().setSeekableByteChannel(channel).get().use { zip ->
-            for (entry in zip.entries) {
-                if (entry.isDirectory) continue
+            // Collect first: central-directory metadata is cheap and lets us report the exact total.
+            val entries = zip.entries.toList().filter { !it.isDirectory && wanted(it.name) }
+            if (entries.isNotEmpty() && entries.all { it.size >= 0 }) {
+                callbacks.onTotals(entries.sumOf { it.size })
+            }
+            for (entry in entries) {
                 if (callbacks.isCancelled()) return
                 val name = entry.name
-                if (!wanted(name)) continue
                 if (options.checkFreeSpace && entry.size > freeSpace()) {
                     callbacks.onError("Not enough free space for $name")
                     return
@@ -177,7 +182,9 @@ class ArchiveEngine(
                     continue
                 }
                 try {
-                    zip.getInputStream(entry).use { input -> copyEntry(name, input, entry.size, out) }
+                    zip.getInputStream(entry).use { input ->
+                        copyEntry(name, input, entry.size, out, expectedCrc = entry.crc)
+                    }
                     callbacks.onEntryFinished(name)
                 } catch (e: Exception) {
                     callbacks.onEntryFailed(name, e.message ?: e.javaClass.simpleName)
@@ -194,6 +201,20 @@ class ArchiveEngine(
             return
         }
         sevenZ.use { archive ->
+            // Header is already parsed: same reflection as listing, for an exact total.
+            runCatching {
+                val archiveField = SevenZFile::class.java.getDeclaredField("archive")
+                archiveField.isAccessible = true
+                val parsed = archiveField.get(archive) ?: return@runCatching
+                val filesField = parsed.javaClass.getDeclaredField("files")
+                filesField.isAccessible = true
+                val files = (filesField.get(parsed) as? Array<*>).orEmpty()
+                    .filterIsInstance<SevenZArchiveEntry>()
+                    .filter { !it.isDirectory && wanted(it.name.replace('\\', '/')) }
+                if (files.isNotEmpty() && files.all { it.size >= 0 }) {
+                    callbacks.onTotals(files.sumOf { it.size })
+                }
+            }
             while (true) {
                 if (callbacks.isCancelled()) return
                 val entry = try {
@@ -225,9 +246,12 @@ class ArchiveEngine(
         }
     }
 
-    private fun copyEntry(name: String, input: InputStream, size: Long, out: OutputStream) {
+    private fun copyEntry(
+        name: String, input: InputStream, size: Long, out: OutputStream, expectedCrc: Long = -1,
+    ) {
         try {
             val buffer = ByteArray(256 * 1024)
+            val crc = java.util.zip.CRC32()
             var written = 0L
             var lastReport = 0L
             while (true) {
@@ -235,11 +259,20 @@ class ArchiveEngine(
                 val n = input.read(buffer)
                 if (n < 0) break
                 out.write(buffer, 0, n)
+                crc.update(buffer, 0, n)
                 written += n
                 if (written - lastReport >= 256 * 1024 || written == size) {
                     callbacks.onEntryProgress(name, written, size)
                     lastReport = written
                 }
+            }
+            // Integrity gate: a truncated/corrupt stream must never be saved as a good file.
+            // (Throws -> sink is aborted and the partial file deleted in the catch below.)
+            if (size >= 0 && written != size) {
+                throw IOException("Incomplete file $name: got $written of $size bytes")
+            }
+            if (expectedCrc >= 0 && crc.value != expectedCrc) {
+                throw IOException("Corrupt file $name: CRC mismatch (expected %08x, got %08x)".format(expectedCrc, crc.value))
             }
             callbacks.onEntryProgress(name, written, size)
             out.close()

@@ -60,8 +60,37 @@ class QueueAdapter(
         b.jobFile.text = job.currentFile
         b.jobFile.visibility = if (job.currentFile.isEmpty()) View.GONE else View.VISIBLE
 
-        val percent = if (job.currentSize > 0) ((job.currentWritten * 100) / job.currentSize).toInt() else 0
-        b.jobProgress.isIndeterminate = job.status == JobStatus.RUNNING && job.currentSize <= 0
+        // Live stats for running jobs: speed · downloaded/total · ETA.
+        if (job.status == JobStatus.RUNNING) {
+            val remaining = when {
+                job.totalSize > 0 -> (job.totalSize - job.totalWritten).coerceAtLeast(0)
+                job.currentSize > 0 -> (job.currentSize - job.currentWritten).coerceAtLeast(0)
+                else -> -1
+            }
+            val eta = ProgressFormat.etaSeconds(remaining, job.speedBps)
+            val sizeText = when {
+                job.totalSize > 0 -> "${ProgressFormat.formatBytes(job.totalWritten)} / ${ProgressFormat.formatBytes(job.totalSize)}"
+                job.currentSize > 0 -> "${ProgressFormat.formatBytes(job.currentWritten)} / ${ProgressFormat.formatBytes(job.currentSize)}"
+                job.totalWritten > 0 -> ProgressFormat.formatBytes(job.totalWritten)
+                else -> ""
+            }
+            b.jobStats.text = buildString {
+                append(ProgressFormat.formatSpeed(job.speedBps))
+                if (sizeText.isNotEmpty()) append(" · ").append(sizeText)
+                if (eta >= 0) append(" · ETA ").append(ProgressFormat.formatDuration(eta))
+            }
+            b.jobStats.visibility = View.VISIBLE
+        } else {
+            b.jobStats.visibility = View.GONE
+        }
+
+        val percent = when {
+            job.totalSize > 0 -> ((job.totalWritten * 100) / job.totalSize).toInt()
+            job.currentSize > 0 -> ((job.currentWritten * 100) / job.currentSize).toInt()
+            job.status == JobStatus.DONE -> 100
+            else -> 0
+        }
+        b.jobProgress.isIndeterminate = job.status == JobStatus.RUNNING && job.totalSize <= 0L && job.currentSize <= 0
         b.jobProgress.progress = percent.coerceIn(0, 100)
         b.jobProgress.visibility = when (job.status) {
             JobStatus.RUNNING, JobStatus.DONE -> View.VISIBLE

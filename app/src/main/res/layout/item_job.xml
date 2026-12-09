@@ -82,6 +82,15 @@
             android:progressTint="@color/accent" />
 
         <TextView
+            android:id="@+id/jobStats"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/jobFile"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

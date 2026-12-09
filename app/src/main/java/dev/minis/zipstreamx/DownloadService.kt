@@ -121,13 +121,19 @@ class DownloadService : Service() {
                     }
                 },
                 callbacks = object : ArchiveEngine.Callbacks {
+                    override fun onTotals(totalBytes: Long) {
+                        DownloadQueue.totals(id, totalBytes)
+                    }
+
                     override fun onEntryStarted(name: String, size: Long) {
                         DownloadQueue.entryStarted(id)
                         DownloadQueue.progress(id, name, 0, size)
                     }
 
-                    override fun onEntryProgress(name: String, written: Long, size: Long) =
+                    override fun onEntryProgress(name: String, written: Long, size: Long) {
                         DownloadQueue.progress(id, name, written, size)
+                        refreshNotification(id)
+                    }
 
                     override fun onEntryFinished(name: String) {
                         DownloadQueue.entryFinished(id, true)
@@ -180,14 +186,41 @@ class DownloadService : Service() {
         startForeground(NOTIFICATION_ID, notification())
     }
 
-    private fun notification(): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
+    private val lastNotifyMs = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Throttled (1/s) shade update with live speed/size/ETA of the given job. */
+    private fun refreshNotification(id: Long) {
+        val now = System.currentTimeMillis()
+        if (now - lastNotifyMs.get() < 1000) return
+        lastNotifyMs.set(now)
+        val job = DownloadQueue.get(id) ?: return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.notify(NOTIFICATION_ID, notification(job))
+    }
+
+    private fun notification(job: QueueJob? = null): Notification {
+        val percent = if (job != null && job.totalSize > 0)
+            ((job.totalWritten * 100) / job.totalSize).toInt().coerceIn(0, 100) else -1
+        val eta = if (job != null && job.totalSize > 0)
+            ProgressFormat.etaSeconds(job.totalSize - job.totalWritten, job.speedBps) else -1
+        val text = if (job == null) getString(R.string.download_running) else buildString {
+            append(job.archiveName)
+            append(" · ").append(ProgressFormat.formatSpeed(job.speedBps))
+            if (job.totalSize > 0) {
+                append(" · ").append(ProgressFormat.formatBytes(job.totalWritten))
+                    .append("/").append(ProgressFormat.formatBytes(job.totalSize))
+            }
+            if (eta >= 0) append(" · ETA ").append(ProgressFormat.formatDuration(eta))
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.download_running))
+            .setContentText(text)
+            .setProgress(100, if (percent >= 0) percent else 0, percent < 0)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()
+    }
 
     override fun onDestroy() {
         scope.cancel()

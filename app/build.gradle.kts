@@ -44,5 +44,6 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
+    implementation("com.github.junrar:junrar:8.1.2")
     testImplementation("junit:junit:4.13.2")
 }

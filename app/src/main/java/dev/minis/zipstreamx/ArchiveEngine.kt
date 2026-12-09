@@ -2,6 +2,7 @@ package dev.minis.zipstreamx
 
 import android.os.StatFs
 import android.os.Environment
+import com.github.junrar.Archive
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -22,7 +23,7 @@ data class DownloadOptions(
 
 /**
  * Streams an archive over HTTP and writes every contained file to an [OutputStream]
- * from [sinkFactory]. Supports ZIP/ZIP64 and 7z (LZMA/LZMA2/BZip2/Deflate...).
+ * from [sinkFactory]. Supports ZIP/ZIP64, 7z (LZMA/LZMA2/BZip2/Deflate...) and RAR.
  */
 class ArchiveEngine(
     private val url: String,
@@ -45,7 +46,7 @@ class ArchiveEngine(
     }
 
     enum class Format {
-        ZIP, SEVEN_Z;
+        ZIP, SEVEN_Z, RAR;
 
         companion object {
             fun sniff(magic: ByteArray): Format? = when {
@@ -54,6 +55,10 @@ class ArchiveEngine(
                 magic.size >= 6 && magic[0] == 0x37.toByte() && magic[1] == 0x7A.toByte() &&
                     magic[2] == 0xBC.toByte() && magic[3] == 0xAF.toByte() &&
                     magic[4] == 0x27.toByte() && magic[5] == 0x1C.toByte() -> SEVEN_Z
+                magic.size >= 6 && magic[0] == 0x52.toByte() && magic[1] == 0x61.toByte() &&
+                    magic[2] == 0x72.toByte() && magic[3] == 0x21.toByte() &&
+                    magic[4] == 0x1A.toByte() && magic[5] == 0x07.toByte() &&
+                    (magic.size < 7 || magic[6] == 0x00.toByte() || magic[6] == 0x01.toByte()) -> RAR
                 else -> null
             }
         }
@@ -76,12 +81,13 @@ class ArchiveEngine(
             if (cache.exists()) cache.delete()
             return try {
                 HttpRandomAccessChannel(url, cache, headers = headers, connections = connections).use { channel ->
-                    val magic = ByteArray(6)
+                    val magic = ByteArray(8)
                     channel.read(ByteBuffer.wrap(magic))
                     channel.position(0)
                     when (Format.sniff(magic)) {
                         Format.ZIP -> listZip(channel)
                         Format.SEVEN_Z -> listSevenZ(channel)
+                        Format.RAR -> listRar(channel)
                         null -> null
                     }
                 }
@@ -121,6 +127,20 @@ class ArchiveEngine(
                     .map { it.name.replace('\\', '/') to it.size }
             }
         }
+
+        private fun openRar(channel: HttpRandomAccessChannel): Archive = try {
+            RarSupport.open(channel)
+        } catch (e: Exception) {
+            // Keep RarException's classification (encrypted headers -> PASSWORD, etc.).
+            throw DownloadException(
+                Errors.kindOf(e), e.message ?: e.javaClass.simpleName, cause = e)
+        }
+
+        private fun listRar(channel: HttpRandomAccessChannel): List<Pair<String, Long>> =
+            openRar(channel).use { archive ->
+                archive.fileHeaders.filter { !it.isDirectory }
+                    .map { it.fileName.replace('\\', '/') to it.fullUnpackSize }
+            }
     }
 
     private val cacheFile = File(cacheDir, "remote-archive-cache.bin")
@@ -134,12 +154,13 @@ class ArchiveEngine(
             connections = options.connections,
             avoidRateLimits = options.avoidRateLimits,
         ).use { channel ->
-            val magic = ByteArray(6)
+            val magic = ByteArray(8)
             channel.read(ByteBuffer.wrap(magic))
             channel.position(0)
             when (Format.sniff(magic)) {
                 Format.ZIP -> extractZip(channel)
                 Format.SEVEN_Z -> extractSevenZ(channel)
+                Format.RAR -> extractRar(channel)
                 null -> {
                     // A web page here means the URL is a landing/share page, not a file link.
                     val head = ByteArray(512)
@@ -154,7 +175,7 @@ class ArchiveEngine(
                             "the server returned a web page (${channel.contentType ?: "HTML"})"))
                     } else {
                         callbacks.onError(
-                            "Not a ZIP or 7z archive (magic ${magic.joinToString(" ") { "%02x".format(it) }})")
+                            "Not a ZIP, 7z or RAR archive (magic ${magic.joinToString(" ") { "%02x".format(it) }})")
                     }
                 }
             }
@@ -254,6 +275,56 @@ class ArchiveEngine(
                 }
                 try {
                     copyEntry(name, SevenZEntryInput(archive), entry.size, out)
+                    callbacks.onEntryFinished(name)
+                } catch (e: Exception) {
+                    callbacks.onEntryFailed(
+                        name, e.message ?: e.javaClass.simpleName, Errors.kindOf(e))
+                }
+            }
+        }
+    }
+
+    private fun extractRar(channel: HttpRandomAccessChannel) {
+        val archive = try {
+            openRar(channel)
+        } catch (e: Exception) {
+            callbacks.onError(e.message ?: e.javaClass.simpleName)
+            return
+        }
+        archive.use { ar ->
+            val files = ar.fileHeaders.filter {
+                !it.isDirectory && wanted(it.fileName.replace('\\', '/'))
+            }
+            if (files.isNotEmpty() && files.all { it.fullUnpackSize >= 0 }) {
+                callbacks.onTotals(files.sumOf { it.fullUnpackSize })
+            }
+            for (hd in files) {
+                if (callbacks.isCancelled()) return
+                val name = hd.fileName.replace('\\', '/')
+                callbacks.onEntryStarted(name, hd.fullUnpackSize)
+                if (hd.isEncrypted) {
+                    callbacks.onEntryFailed(name,
+                        "Password-protected RAR file — password-protected archives aren't supported yet",
+                        ErrorKind.PASSWORD)
+                    continue
+                }
+                if (hd.isSplitBefore || hd.isSplitAfter) {
+                    callbacks.onEntryFailed(name,
+                        "Multi-volume RAR: this file is split across volumes; a single link can't provide the other volumes",
+                        ErrorKind.UNSUPPORTED)
+                    continue
+                }
+                if (options.checkFreeSpace && hd.fullUnpackSize > freeSpace()) {
+                    callbacks.onEntryFailed(name, noSpaceDetail(hd.fullUnpackSize), ErrorKind.NO_SPACE)
+                    continue
+                }
+                val out = sinkFactory(name, hd.fullUnpackSize)
+                if (out == null) {
+                    callbacks.onEntrySkipped(name)
+                    continue
+                }
+                try {
+                    ar.getInputStream(hd).use { copyEntry(name, it, hd.fullUnpackSize, out) }
                     callbacks.onEntryFinished(name)
                 } catch (e: Exception) {
                     callbacks.onEntryFailed(

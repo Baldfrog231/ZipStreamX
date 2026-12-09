@@ -13,6 +13,7 @@ enum class ErrorKind(val label: String) {
     INCOMPLETE("Incomplete download"),
     NO_SPACE("Not enough storage"),
     CANCELLED("Cancelled"),
+    PASSWORD("Password-protected"),
     /** Link serves a web page (landing/share page), not the archive file itself. */
     NOT_DIRECT("Not a direct download link"),
     UNSUPPORTED("Unsupported archive"),
@@ -46,6 +47,10 @@ object Errors {
         var cur = e
         while (cur != null) {
             if (cur is DownloadException) return cur.kind
+            // Junrar's exception names are more reliable than their messages.
+            val simple = cur.javaClass.simpleName
+            if ("Crc" in simple) return ErrorKind.CORRUPT
+            if ("WrongPassword" in simple) return ErrorKind.PASSWORD
             val m = cur.message ?: ""
             kindFromMessage(m)?.let { return it }
             cur = cur.cause
@@ -62,7 +67,10 @@ object Errors {
             "crc mismatch" in l || "bad content-range" in l -> ErrorKind.CORRUPT
             "short block" in l || "short read" in l || "incomplete" in l -> ErrorKind.INCOMPLETE
             "not enough free space" in l || "no space" in l -> ErrorKind.NO_SPACE
-            "not a zip or 7z" in l || "does not support ranges" in l || "cannot open 7z" in l -> ErrorKind.UNSUPPORTED
+            "password" in l || "encrypt" in l -> ErrorKind.PASSWORD
+            "dictionary" in l -> ErrorKind.UNSUPPORTED
+            "not a zip, 7z or rar" in l || "does not support ranges" in l ||
+                "cannot open 7z" in l -> ErrorKind.UNSUPPORTED
             "http 404" in l || "http 410" in l -> ErrorKind.NOT_FOUND
             "http 401" in l || "http 403" in l -> ErrorKind.FORBIDDEN
             "http 429" in l || "503" in l -> ErrorKind.RATE_LIMITED
@@ -75,7 +83,7 @@ object Errors {
 
     /** Clear, actionable message for links that serve a page instead of a file. */
     fun notDirectMessage(detail: String): String =
-        "This is not a direct download link — $detail, not a ZIP or 7z file. " +
+        "This is not a direct download link — $detail, not a ZIP, 7z or RAR file. " +
             "To download from it: open this link in ZipStream's built-in browser, " +
             "open the page there and copy the file's direct download link " +
             "(usually ending in .zip or .7z), then paste that link here."

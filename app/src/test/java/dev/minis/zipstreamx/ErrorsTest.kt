@@ -46,6 +46,14 @@ class ErrorsTest {
         assertFalse(Errors.looksLikeHtml("text/plain", "hello world".encodeToByteArray()))
     }
 
+    @Test fun rarErrorKinds() {
+        class CrcErrorException(message: String) : Exception(message)
+        assertEquals(ErrorKind.CORRUPT, Errors.kindOf(CrcErrorException("failed")))
+        assertEquals(ErrorKind.PASSWORD, Errors.kindOf(Exception("password required")))
+        assertEquals(ErrorKind.PASSWORD, Errors.kindFromMessage("archive is encrypted"))
+        assertEquals(ErrorKind.UNSUPPORTED, Errors.kindFromMessage("dictionary size too large"))
+    }
+
     @Test fun display() {
         assertEquals(
             "✗ a.bin — Incomplete download: got 10 B of 20 B",

@@ -23,8 +23,8 @@
     <string name="choose_files">Let me choose which files to download</string>
     <string name="add_to_queue">⬇  Add to queue</string>
     <string name="empty_title">Stream archives straight to files</string>
-    <string name="empty_body">ZIP and 7z files are read remotely and only the files inside are saved. Use the browser to grab links from Pixeldrain, MediaFire and friends.</string>
-    <string name="no_downloads">Paste an archive link to start. ZIP and 7z are supported.</string>
+    <string name="empty_body">ZIP, 7z and RAR files are read remotely and only the files inside are saved. Use the browser to grab links from Pixeldrain, MediaFire and friends.</string>
+    <string name="no_downloads">Paste an archive link to start. ZIP, 7z and RAR files are supported.</string>
     <string name="download_channel">Downloads</string>
     <string name="download_channel_desc">Archive download progress</string>
     <string name="download_running">Downloading archive…</string>

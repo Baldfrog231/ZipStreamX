@@ -1,7 +1,6 @@
 package dev.minis.zipstreamx
 
 import android.content.Context
-import android.net.Uri
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 
@@ -17,22 +16,29 @@ object AdBlocker {
                 .filter { it.isNotEmpty() && !it.startsWith("#") }
                 .toSet()
         }
-        android.util.Log.d("AdBlocker", "init: ${hosts.size} hosts")
     }
 
-    fun shouldBlock(url: String): Boolean {
-        val uri = Uri.parse(url)
-        val host = uri.host?.lowercase() ?: return false
-        var candidate = host
+    fun shouldBlock(url: String, knownHosts: Set<String> = hosts): Boolean {
+        val host = hostOf(url) ?: return false
+        return isBlockedHost(host, knownHosts)
+    }
+
+    fun isBlockedHost(host: String, knownHosts: Set<String> = hosts): Boolean {
+        var candidate = host.lowercase()
         while (true) {
-            if (candidate in hosts) {
-                android.util.Log.d("AdBlocker", "blocked $url")
-                return true
-            }
+            if (candidate in knownHosts) return true
             val dot = candidate.indexOf('.')
             if (dot < 0) return false
             candidate = candidate.substring(dot + 1)
         }
+    }
+
+    /** Pure host extraction (no Android Uri) so this is unit-testable on the JVM. */
+    fun hostOf(url: String): String? {
+        var s = url.substringAfter("://", url)
+        s = s.substringBefore('/').substringBefore('?').substringBefore('#')
+        s = s.substringAfterLast('@').substringBefore(':') // userinfo and port
+        return s.lowercase().ifBlank { null }
     }
 
     fun emptyResponse(): WebResourceResponse =

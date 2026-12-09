@@ -351,3 +351,10 @@ zanox.com
 zergnet.com
 zeotap.com
 zopim.com
+exoclick.com
+adsterra.com
+hilltopads.net
+clickadu.com
+# popunder / redirect networks
+profitableratecpm.com
+twinrdsrv.com

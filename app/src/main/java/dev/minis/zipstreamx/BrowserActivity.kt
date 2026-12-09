@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
+import android.os.Message
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -30,6 +31,9 @@ class BrowserActivity : AppCompatActivity() {
     private lateinit var binding: ActivityBrowserBinding
     private var adblockEnabled = true
 
+    /** Pages the user deliberately navigated from — Back returns here, skipping redirect/ad hops. */
+    private val backStack = BackStack()
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,6 +49,8 @@ class BrowserActivity : AppCompatActivity() {
             allowFileAccess = false
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            // We handle onCreateWindow ourselves so pop-ups can be vetted/blocked.
+            setSupportMultipleWindows(true)
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
@@ -60,7 +66,16 @@ class BrowserActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
                 val scheme = uri.scheme?.lowercase() ?: return false
-                if (scheme == "http" || scheme == "https") return false
+                if (scheme == "http" || scheme == "https") {
+                    // Same-window pop-ups/redirects to ad hosts: consume the navigation
+                    // and stay on the current page instead of being dragged away.
+                    if (adblockEnabled && AdBlocker.shouldBlock(uri.toString())) return true
+                    // Only user taps count as "real" history for Back; JS/meta/server
+                    // redirects (no gesture) must not bury or replace the page the
+                    // user actually chose, or Back can never return to it.
+                    if (request.hasGesture()) noteUserNavigation(view.url, uri.toString())
+                    return false
+                }
                 return try {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
                     true
@@ -71,6 +86,7 @@ class BrowserActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 if (url != "about:blank") binding.addressBar.setText(url)
+                updateNav()
             }
 
             override fun onPageFinished(view: WebView, url: String) {
@@ -83,6 +99,53 @@ class BrowserActivity : AppCompatActivity() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 binding.progress.progress = newProgress
                 binding.progress.isVisible = newProgress < 100
+            }
+
+            /**
+             * Pop-up (window.open / target=_blank) gate. Script-fired pop-ups and dialogs
+             * are denied outright. A user-gesture window is vetted in a throwaway WebView:
+             * ad hosts die there; anything else is loaded in the main view instead, so
+             * legitimate "open download in new tab" links still work in our single window.
+             */
+            override fun onCreateWindow(
+                view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?,
+            ): Boolean {
+                if (resultMsg?.obj !is WebView.WebViewTransport) return false
+                if (isDialog || !isUserGesture) return false
+                val main = binding.webView
+                val popup = WebView(this@BrowserActivity)
+                popup.settings.javaScriptEnabled = true
+                popup.webViewClient = object : WebViewClient() {
+                    private var handled = false
+
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView, request: WebResourceRequest,
+                    ): Boolean {
+                        if (handled) return true // consume; popup is being retired
+                        handled = true
+                        val url = request.url.toString()
+                        // First navigation of the pop-up decides its fate. Ad hosts die
+                        // here; anything else loads in the main view (single-window
+                        // emulation of a new tab). The throwaway view is always retired.
+                        if (!(adblockEnabled && AdBlocker.shouldBlock(url))) {
+                            noteUserNavigation(main.url, url)
+                            main.loadUrl(url)
+                        }
+                        v.post { v.destroy() }
+                        return true
+                    }
+
+                    override fun onPageFinished(v: WebView, url: String?) {
+                        if (!handled) {
+                            handled = true
+                            v.destroy()
+                        }
+                    }
+                }
+                val transport = resultMsg.obj as WebView.WebViewTransport
+                transport.webView = popup
+                resultMsg.sendToTarget()
+                return true
             }
         }
 
@@ -101,7 +164,7 @@ class BrowserActivity : AppCompatActivity() {
         }
 
         binding.toolbar.setNavigationOnClickListener { finish() }
-        binding.backButton.setOnClickListener { if (web.canGoBack()) web.goBack() else finish() }
+        binding.backButton.setOnClickListener { goBack() }
         binding.forwardButton.setOnClickListener { if (web.canGoForward()) web.goForward() }
         binding.reloadButton.setOnClickListener { web.reload() }
 
@@ -152,19 +215,34 @@ class BrowserActivity : AppCompatActivity() {
         binding.adblockButton.alpha = if (adblockEnabled) 1f else 0.35f
     }
 
+    /** Record the page being left when the user deliberately navigates somewhere new. */
+    private fun noteUserNavigation(fromUrl: String?, toUrl: String) {
+        if (fromUrl != null && fromUrl != toUrl) backStack.push(fromUrl)
+    }
+
     private fun loadFromAddressBar() {
         var text = binding.addressBar.text.toString().trim()
         if (text.isEmpty()) return
         if (!text.contains("://")) text = "https://$text"
+        noteUserNavigation(binding.webView.url, text)
         binding.webView.loadUrl(text)
     }
 
     private fun goBack() {
-        if (binding.webView.canGoBack()) binding.webView.goBack() else finish()
+        // Our stack first: it holds only pages the user chose, so Back skips over
+        // redirect/ad hops instead of landing on them (or exiting when WebView's
+        // own history was overwritten by a redirect and canGoBack() is false).
+        val target = backStack.pop()
+        when {
+            target != null -> binding.webView.loadUrl(target)
+            binding.webView.canGoBack() -> binding.webView.goBack()
+            else -> finish()
+        }
+        updateNav()
     }
 
     private fun updateNav() {
-        binding.backButton.isEnabled = binding.webView.canGoBack()
+        binding.backButton.isEnabled = backStack.isNotEmpty() || binding.webView.canGoBack()
         binding.forwardButton.isEnabled = binding.webView.canGoForward()
     }
 

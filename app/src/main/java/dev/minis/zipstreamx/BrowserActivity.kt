@@ -40,8 +40,8 @@ class BrowserActivity : AppCompatActivity() {
     /** True while the current load chain was started deliberately (tap, address bar, Back). */
     private var navFromUser = false
 
-    /** True once the current page has finished loading (a new navigation then is user-driven). */
-    private var pageSettled = false
+    /** User page already retried by Back and immediately redirected away from again (anti-loop). */
+    private var backFallbackFor: String? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,12 +79,12 @@ class BrowserActivity : AppCompatActivity() {
                     // Same-window pop-ups/redirects to ad hosts: consume the navigation
                     // and stay on the current page instead of being dragged away.
                     if (adblockEnabled && AdBlocker.shouldBlock(uri.toString())) return true
-                    // A navigation is "user" history only if it came from a tap or from a
-                    // fully-loaded page. Mid-load JS/meta/server redirect chains are not:
-                    // they must not bury or replace the page the user actually chose,
-                    // and the page recorded must be that user page — never the current
-                    // (possibly ad-hop) view.url.
-                    if (request.hasGesture() || pageSettled) deliberateNavigation(uri.toString())
+                    // Only a genuine tap counts as user history. Timer/JS pop-under
+                    // redirects fire after the page has settled too, so "settled" must
+                    // NOT count — that loops Back between the pop-under landing page
+                    // and its registration redirect. The page recorded is the last
+                    // *user* page, never the current (possibly ad-hop) view.url.
+                    if (request.hasGesture()) deliberateNavigation(uri.toString())
                     return false
                 }
                 return try {
@@ -96,13 +96,11 @@ class BrowserActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                pageSettled = false
                 if (url != "about:blank") binding.addressBar.setText(url)
                 updateNav()
             }
 
             override fun onPageFinished(view: WebView, url: String) {
-                pageSettled = true
                 if (url != "about:blank") binding.addressBar.setText(url)
                 // Only a deliberately-started load chain earns "user page" status;
                 // redirect hops that end an undesired chain don't overwrite it.
@@ -242,7 +240,10 @@ class BrowserActivity : AppCompatActivity() {
      */
     private fun deliberateNavigation(toUrl: String) {
         navFromUser = true
-        val from = userPage ?: binding.webView.url
+        backFallbackFor = null
+        // Only ever record leaving a *user* page; if none is known yet, Back's
+        // user-page fallback (below) still covers the initial-load chain.
+        val from = userPage
         if (from != null && from != toUrl) backStack.push(from)
     }
 
@@ -267,7 +268,12 @@ class BrowserActivity : AppCompatActivity() {
                 navFromUser = true
                 binding.webView.loadUrl(target)
             }
+            // Anti-loop: if we already fell back to this user page and it immediately
+            // redirected away again (pop-under landing -> registration), don't reload
+            // it forever — exit instead. WebView history here is just the loop entries.
+            user != null && user == backFallbackFor && user != binding.webView.url -> finish()
             user != null && user != binding.webView.url -> {
+                backFallbackFor = user
                 navFromUser = true
                 binding.webView.loadUrl(user)
             }

@@ -34,6 +34,15 @@ class BrowserActivity : AppCompatActivity() {
     /** Pages the user deliberately navigated from — Back returns here, skipping redirect/ad hops. */
     private val backStack = BackStack()
 
+    /** Last page the user actually chose to land on (never an ad/redirect hop). */
+    private var userPage: String? = null
+
+    /** True while the current load chain was started deliberately (tap, address bar, Back). */
+    private var navFromUser = false
+
+    /** True once the current page has finished loading (a new navigation then is user-driven). */
+    private var pageSettled = false
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,10 +79,12 @@ class BrowserActivity : AppCompatActivity() {
                     // Same-window pop-ups/redirects to ad hosts: consume the navigation
                     // and stay on the current page instead of being dragged away.
                     if (adblockEnabled && AdBlocker.shouldBlock(uri.toString())) return true
-                    // Only user taps count as "real" history for Back; JS/meta/server
-                    // redirects (no gesture) must not bury or replace the page the
-                    // user actually chose, or Back can never return to it.
-                    if (request.hasGesture()) noteUserNavigation(view.url, uri.toString())
+                    // A navigation is "user" history only if it came from a tap or from a
+                    // fully-loaded page. Mid-load JS/meta/server redirect chains are not:
+                    // they must not bury or replace the page the user actually chose,
+                    // and the page recorded must be that user page — never the current
+                    // (possibly ad-hop) view.url.
+                    if (request.hasGesture() || pageSettled) deliberateNavigation(uri.toString())
                     return false
                 }
                 return try {
@@ -85,12 +96,20 @@ class BrowserActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                pageSettled = false
                 if (url != "about:blank") binding.addressBar.setText(url)
                 updateNav()
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                pageSettled = true
                 if (url != "about:blank") binding.addressBar.setText(url)
+                // Only a deliberately-started load chain earns "user page" status;
+                // redirect hops that end an undesired chain don't overwrite it.
+                if (navFromUser && url != "about:blank") {
+                    userPage = url
+                    navFromUser = false
+                }
                 updateNav()
             }
         }
@@ -128,7 +147,7 @@ class BrowserActivity : AppCompatActivity() {
                         // here; anything else loads in the main view (single-window
                         // emulation of a new tab). The throwaway view is always retired.
                         if (!(adblockEnabled && AdBlocker.shouldBlock(url))) {
-                            noteUserNavigation(main.url, url)
+                            deliberateNavigation(url)
                             main.loadUrl(url)
                         }
                         v.post { v.destroy() }
@@ -199,6 +218,7 @@ class BrowserActivity : AppCompatActivity() {
 
         val initial = intent.getStringExtra("url")?.takeIf { it.startsWith("http") }
         if (initial != null) {
+            navFromUser = true
             web.loadUrl(initial)
         } else {
             // Blank start: focus the URL bar so a link can be pasted right away.
@@ -215,26 +235,42 @@ class BrowserActivity : AppCompatActivity() {
         binding.adblockButton.alpha = if (adblockEnabled) 1f else 0.35f
     }
 
-    /** Record the page being left when the user deliberately navigates somewhere new. */
-    private fun noteUserNavigation(fromUrl: String?, toUrl: String) {
-        if (fromUrl != null && fromUrl != toUrl) backStack.push(fromUrl)
+    /**
+     * The user is deliberately going to [toUrl]: remember the last *user* page (never
+     * whatever ad/redirect hop is currently showing) so Back can return to it, and
+     * mark the resulting load chain as user-started.
+     */
+    private fun deliberateNavigation(toUrl: String) {
+        navFromUser = true
+        val from = userPage ?: binding.webView.url
+        if (from != null && from != toUrl) backStack.push(from)
     }
 
     private fun loadFromAddressBar() {
         var text = binding.addressBar.text.toString().trim()
         if (text.isEmpty()) return
         if (!text.contains("://")) text = "https://$text"
-        noteUserNavigation(binding.webView.url, text)
+        deliberateNavigation(text)
         binding.webView.loadUrl(text)
     }
 
     private fun goBack() {
-        // Our stack first: it holds only pages the user chose, so Back skips over
-        // redirect/ad hops instead of landing on them (or exiting when WebView's
-        // own history was overwritten by a redirect and canGoBack() is false).
+        // 1) Our stack (only deliberately-left user pages).
+        // 2) The last user page itself, if a redirect chain dragged us away from it
+        //    (covers chains starting before any tap was recorded, and WebView history
+        //    overwritten by redirects where canGoBack() is false).
+        // 3) WebView history, then exit.
         val target = backStack.pop()
+        val user = userPage
         when {
-            target != null -> binding.webView.loadUrl(target)
+            target != null -> {
+                navFromUser = true
+                binding.webView.loadUrl(target)
+            }
+            user != null && user != binding.webView.url -> {
+                navFromUser = true
+                binding.webView.loadUrl(user)
+            }
             binding.webView.canGoBack() -> binding.webView.goBack()
             else -> finish()
         }
@@ -242,7 +278,10 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun updateNav() {
-        binding.backButton.isEnabled = backStack.isNotEmpty() || binding.webView.canGoBack()
+        val user = userPage
+        binding.backButton.isEnabled = backStack.isNotEmpty() ||
+            (user != null && user != binding.webView.url) ||
+            binding.webView.canGoBack()
         binding.forwardButton.isEnabled = binding.webView.canGoForward()
     }
 

@@ -100,7 +100,9 @@
                     android:gravity="top"
                     android:hint="@string/one_link_per_line"
                     android:inputType="textMultiLine|textUri"
+                    android:maxLines="3"
                     android:minLines="3"
+                    android:scrollbars="vertical"
                     android:textColor="@color/text_primary"
                     android:textColorHint="@color/text_secondary" />
             </com.google.android.material.textfield.TextInputLayout>

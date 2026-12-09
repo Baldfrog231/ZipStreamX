@@ -72,6 +72,16 @@
             android:textSize="13sp"
             android:visibility="gone" />
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/browserButton"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="end"
+            android:text="🌐 Open in built-in browser"
+            android:textColor="@color/accent"
+            android:visibility="gone" />
+
         <ProgressBar
             android:id="@+id/jobProgress"
             style="?android:attr/progressBarStyleHorizontal"

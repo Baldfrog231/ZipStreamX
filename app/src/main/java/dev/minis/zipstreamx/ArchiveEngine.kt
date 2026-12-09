@@ -39,7 +39,7 @@ class ArchiveEngine(
         fun onEntryProgress(name: String, written: Long, size: Long)
         fun onEntryFinished(name: String)
         fun onEntrySkipped(name: String)
-        fun onEntryFailed(name: String, reason: String)
+        fun onEntryFailed(name: String, reason: String, kind: ErrorKind = ErrorKind.UNKNOWN)
         fun onError(message: String)
         fun isCancelled(): Boolean
     }
@@ -140,9 +140,24 @@ class ArchiveEngine(
             when (Format.sniff(magic)) {
                 Format.ZIP -> extractZip(channel)
                 Format.SEVEN_Z -> extractSevenZ(channel)
-                null -> callbacks.onError(
-                    "Not a ZIP or 7z archive (magic ${magic.joinToString(" ") { "%02x".format(it) }})"
-                )
+                null -> {
+                    // A web page here means the URL is a landing/share page, not a file link.
+                    val head = ByteArray(512)
+                    runCatching {
+                        channel.position(0)
+                        val buf = ByteBuffer.wrap(head)
+                        channel.read(buf)
+                        head.copyOf(buf.position())
+                    }.getOrDefault(magic)
+                    if (Errors.looksLikeHtml(channel.contentType, head)) {
+                        callbacks.onError(
+                            "This link isn't a direct download — it serves a web page, not a ZIP/7z file. " +
+                                "Open it in ZipStream's built-in browser and copy the direct download link from there.")
+                    } else {
+                        callbacks.onError(
+                            "Not a ZIP or 7z archive (magic ${magic.joinToString(" ") { "%02x".format(it) }})")
+                    }
+                }
             }
         }
         cacheFile.delete()
@@ -171,11 +186,11 @@ class ArchiveEngine(
             for (entry in entries) {
                 if (callbacks.isCancelled()) return
                 val name = entry.name
-                if (options.checkFreeSpace && entry.size > freeSpace()) {
-                    callbacks.onError("Not enough free space for $name")
-                    return
-                }
                 callbacks.onEntryStarted(name, entry.size)
+                if (options.checkFreeSpace && entry.size > freeSpace()) {
+                    callbacks.onEntryFailed(name, noSpaceDetail(entry.size), ErrorKind.NO_SPACE)
+                    continue
+                }
                 val out = sinkFactory(name, entry.size)
                 if (out == null) {
                     callbacks.onEntrySkipped(name)
@@ -187,7 +202,8 @@ class ArchiveEngine(
                     }
                     callbacks.onEntryFinished(name)
                 } catch (e: Exception) {
-                    callbacks.onEntryFailed(name, e.message ?: e.javaClass.simpleName)
+                    callbacks.onEntryFailed(
+                        name, e.message ?: e.javaClass.simpleName, Errors.kindOf(e))
                 }
             }
         }
@@ -226,11 +242,12 @@ class ArchiveEngine(
                 if (entry.isDirectory) continue
                 val name = entry.name.replace('\\', '/')
                 if (!wanted(name)) continue
-                if (options.checkFreeSpace && entry.size > freeSpace()) {
-                    callbacks.onError("Not enough free space for $name")
-                    return
-                }
                 callbacks.onEntryStarted(name, entry.size)
+                if (options.checkFreeSpace && entry.size > freeSpace()) {
+                    callbacks.onEntryFailed(name, noSpaceDetail(entry.size), ErrorKind.NO_SPACE)
+                    // Consume/skip this entry's data is unnecessary: SevenZFile advances on nextEntry.
+                    continue
+                }
                 val out = sinkFactory(name, entry.size)
                 if (out == null) {
                     callbacks.onEntrySkipped(name)
@@ -240,11 +257,16 @@ class ArchiveEngine(
                     copyEntry(name, SevenZEntryInput(archive), entry.size, out)
                     callbacks.onEntryFinished(name)
                 } catch (e: Exception) {
-                    callbacks.onEntryFailed(name, e.message ?: e.javaClass.simpleName)
+                    callbacks.onEntryFailed(
+                        name, e.message ?: e.javaClass.simpleName, Errors.kindOf(e))
                 }
             }
         }
     }
+
+    private fun noSpaceDetail(needed: Long): String =
+        "Not enough free space: needs ${ProgressFormat.formatBytes(needed)}, " +
+            "${ProgressFormat.formatBytes(freeSpace())} available"
 
     private fun copyEntry(
         name: String, input: InputStream, size: Long, out: OutputStream, expectedCrc: Long = -1,
@@ -269,16 +291,27 @@ class ArchiveEngine(
             // Integrity gate: a truncated/corrupt stream must never be saved as a good file.
             // (Throws -> sink is aborted and the partial file deleted in the catch below.)
             if (size >= 0 && written != size) {
-                throw IOException("Incomplete file $name: got $written of $size bytes")
+                throw DownloadException(
+                    ErrorKind.INCOMPLETE,
+                    "Incomplete file $name: got ${ProgressFormat.formatBytes(written)} of " +
+                        "${ProgressFormat.formatBytes(size)} (missing ${ProgressFormat.formatBytes(size - written)})")
             }
             if (expectedCrc >= 0 && crc.value != expectedCrc) {
-                throw IOException("Corrupt file $name: CRC mismatch (expected %08x, got %08x)".format(expectedCrc, crc.value))
+                throw DownloadException(
+                    ErrorKind.CORRUPT,
+                    "Corrupt file $name: CRC mismatch (expected %08x, got %08x)".format(expectedCrc, crc.value))
             }
             callbacks.onEntryProgress(name, written, size)
             out.close()
         } catch (e: Exception) {
             runCatching { if (out is MediaStoreSink) out.abort() else out.close() }
-            throw IOException(e.message ?: e.javaClass.simpleName, e)
+            // Preserve precise classification instead of flattening to a bare IOException.
+            when (e) {
+                is DownloadException -> throw e
+                is InterruptedException -> throw DownloadException(ErrorKind.CANCELLED, "Cancelled", cause = e)
+                else -> throw DownloadException(
+                    Errors.kindOf(e), e.message ?: e.javaClass.simpleName, Errors.httpCodeOf(e), e)
+            }
         }
     }
 

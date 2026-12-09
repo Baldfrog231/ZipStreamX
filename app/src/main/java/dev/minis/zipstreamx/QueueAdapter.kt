@@ -10,6 +10,7 @@ class QueueAdapter(
     private val onCancel: (Long) -> Unit,
     private val onRetry: (Long) -> Unit,
     private val onDelete: (Long) -> Unit,
+    private val onOpenBrowser: (String) -> Unit = {},
 ) : RecyclerView.Adapter<QueueAdapter.Holder>() {
 
     private var items: List<QueueJob> = emptyList()
@@ -48,14 +49,32 @@ class QueueAdapter(
             JobStatus.CANCELLED -> "Cancelled"
         }
 
-        // Quick report for failed jobs: what went wrong, right in the card.
-        if (job.status == JobStatus.FAILED) {
-            val reason = job.error ?: job.message
-            b.jobReport.text = reason.ifBlank { "Unknown error" }
+        // Precise report: kind + specific detail per failed file (also for partly-failed DONE jobs).
+        val showReport = job.errors.isNotEmpty() ||
+            (job.status == JobStatus.FAILED && (!job.error.isNullOrBlank() || job.filesFailed > 0))
+        if (showReport && job.status != JobStatus.CANCELLED) {
+            b.jobReport.text = if (job.errors.isNotEmpty()) {
+                val shown = job.errors.take(3)
+                val totalFailed = maxOf(job.filesFailed, job.errors.size)
+                buildString {
+                    shown.forEachIndexed { i, e -> if (i > 0) append('\n'); append(e.display()) }
+                    if (totalFailed > shown.size) append("\n+${totalFailed - shown.size} more failed")
+                }
+            } else {
+                (job.error ?: job.message).ifBlank { "Unknown error" }
+            }
             b.jobReport.visibility = View.VISIBLE
         } else {
             b.jobReport.visibility = View.GONE
         }
+
+        // Not a direct file link (or the server refused it): offer the built-in browser,
+        // where the real download link usually can be reached/copied.
+        val needsBrowser = job.errors.any {
+            it.kind == ErrorKind.NOT_DIRECT || it.kind == ErrorKind.FORBIDDEN
+        }
+        b.browserButton.visibility = if (needsBrowser && job.status == JobStatus.FAILED) View.VISIBLE else View.GONE
+        b.browserButton.setOnClickListener { onOpenBrowser(job.url) }
 
         b.jobFile.text = job.currentFile
         b.jobFile.visibility = if (job.currentFile.isEmpty()) View.GONE else View.VISIBLE

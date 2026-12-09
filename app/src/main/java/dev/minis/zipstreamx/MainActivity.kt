@@ -34,6 +34,9 @@ class MainActivity : AppCompatActivity() {
         onCancel = { DownloadService.cancel(this, it) },
         onRetry = { DownloadService.retry(this, it) },
         onDelete = { DownloadQueue.remove(it) },
+        onOpenBrowser = { url ->
+            startActivity(Intent(this, BrowserActivity::class.java).putExtra("url", url))
+        },
     )
 
     private val notificationPermission =
@@ -56,7 +59,14 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                DownloadQueue.jobs.collect { jobs -> adapter.submit(jobs) }
+                launch { DownloadQueue.jobs.collect { adapter.submit(DownloadQueue.snapshot()) } }
+                // 1s tick: speeds/ETAs must decay and refresh even when no bytes arrive (stalls).
+                launch {
+                    while (true) {
+                        kotlinx.coroutines.delay(1000)
+                        adapter.submit(DownloadQueue.snapshot())
+                    }
+                }
             }
         }
         DownloadQueue.restoreHistory()

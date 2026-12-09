@@ -47,6 +47,11 @@ class HttpRandomAccessChannel(
     private val pool: ExecutorService = Executors.newFixedThreadPool(connections.coerceIn(1, 8))
     private val futures = HashMap<Int, Future<*>>()
     private var lastBlock = -1
+
+    /** Content-Type of the probed response (e.g. "text/html" for a landing page). */
+    var contentType: String? = null
+        private set
+
     private var totalSize: Long = -1
     private var position: Long = 0
     private var open = true
@@ -80,15 +85,18 @@ class HttpRandomAccessChannel(
 
     private fun probeSize() {
         executeWithRetry(request("bytes=0-0")).use { response ->
+            contentType = response.header("Content-Type")
             when (response.code) {
                 206 -> {
                     val contentRange = response.header("Content-Range")
                     totalSize = contentRange?.substringAfterLast('/')?.toLongOrNull() ?: -1
-                    if (totalSize < 0) throw IOException("Server sent no size: $contentRange")
+                    if (totalSize < 0) throw DownloadException(
+                        ErrorKind.CORRUPT, "Server sent no size in Content-Range '$contentRange'")
                 }
                 200 -> {
                     val length = response.body?.contentLength() ?: -1
-                    if (length < 0) throw IOException("Server does not support ranges and sent no length")
+                    if (length < 0) throw DownloadException(
+                        ErrorKind.UNSUPPORTED, "Server does not support ranges and sent no length")
                     totalSize = length
                     raf.setLength(0)
                     response.body!!.byteStream().use { input ->
@@ -102,13 +110,15 @@ class HttpRandomAccessChannel(
                             offset += n
                         }
                         if (offset != totalSize) {
-                            throw IOException("Short read: got $offset of $totalSize bytes")
+                            throw DownloadException(
+                                ErrorKind.INCOMPLETE, "Short read: got $offset of $totalSize bytes")
                         }
                     }
                     val blocks = ((totalSize + BLOCK - 1) / BLOCK).toInt()
                     for (b in 0 until blocks) loaded.set(b)
                 }
-                else -> throw IOException("HTTP ${response.code} for $url")
+                else -> throw DownloadException(
+                    Errors.kindForHttp(response.code), "HTTP ${response.code} for $url", response.code)
             }
         }
     }
@@ -122,7 +132,9 @@ class HttpRandomAccessChannel(
         while (true) {
             try {
                 executeWithRetry(request("bytes=$start-$end")).use { response ->
-                    if (response.code != 206) throw IOException("Range request failed: HTTP ${response.code}")
+                    if (response.code != 206) throw DownloadException(
+                        Errors.kindForHttp(response.code),
+                        "HTTP ${response.code} for range bytes=$start-$end", response.code)
                     // Integrity: only accept the exact range asked for. A short or
                     // mis-ranged body would otherwise be cached as-is and decompress
                     // into silently corrupt output.
@@ -130,12 +142,16 @@ class HttpRandomAccessChannel(
                     if (range != null) {
                         val m = Regex("""bytes (\d+)-(\d+)/""").find(range)
                         if (m == null || m.groupValues[1].toLong() != start || m.groupValues[2].toLong() != end) {
-                            throw IOException("Bad Content-Range '$range' for bytes=$start-$end")
+                            throw DownloadException(
+                                ErrorKind.CORRUPT,
+                                "Bad Content-Range '$range', expected bytes $start-$end")
                         }
                     }
                     val bytes = response.body?.bytes() ?: ByteArray(0)
                     if (bytes.size != expected) {
-                        throw IOException("Short block $block: got ${bytes.size} of $expected bytes")
+                        throw DownloadException(
+                            ErrorKind.INCOMPLETE,
+                            "Short block $block: got ${bytes.size} of $expected bytes")
                     }
                     synchronized(writeLock) {
                         if (!open) return
@@ -147,7 +163,14 @@ class HttpRandomAccessChannel(
                 return
             } catch (e: IOException) {
                 if (!open) return
-                if (attempt >= 2) throw e
+                if (attempt >= 2) {
+                    if (e is DownloadException) {
+                        throw DownloadException(
+                            e.kind, "Block $block failed after ${attempt + 1} attempts: ${e.message}",
+                            e.httpCode, e)
+                    }
+                    throw e
+                }
                 attempt++
                 Thread.sleep(300L * attempt)
             }
@@ -163,7 +186,9 @@ class HttpRandomAccessChannel(
         try {
             future.get()
         } catch (e: java.util.concurrent.ExecutionException) {
-            throw IOException(e.cause?.message ?: "Block fetch failed", e.cause)
+            val cause = e.cause
+            throw (cause as? DownloadException)
+                ?: IOException(cause?.message ?: "Block fetch failed", cause)
         } finally {
             synchronized(lock) { futures.remove(block) }
         }

@@ -145,11 +145,11 @@ class DownloadService : Service() {
                         DownloadQueue.message(id, "Skipped (already downloaded) $name")
                     }
 
-                    override fun onEntryFailed(name: String, reason: String) {
-                        DownloadQueue.entryFailed(id, name, reason)
+                    override fun onEntryFailed(name: String, reason: String, kind: ErrorKind) {
+                        DownloadQueue.entryFailed(id, name, reason, kind)
                     }
 
-                    override fun onError(message: String) = DownloadQueue.message(id, message)
+                    override fun onError(message: String) = DownloadQueue.jobError(id, message)
 
                     override fun isCancelled(): Boolean =
                         DownloadQueue.isCancelled(id) || Thread.currentThread().isInterrupted
@@ -171,7 +171,9 @@ class DownloadService : Service() {
         } catch (e: CancellationException) {
             DownloadQueue.finish(id, JobStatus.CANCELLED, "Cancelled")
         } catch (e: Exception) {
-            DownloadQueue.finish(id, JobStatus.FAILED, "Failed", e.message ?: e.javaClass.simpleName)
+            val detail = e.message ?: e.javaClass.simpleName
+            DownloadQueue.jobError(id, detail)
+            DownloadQueue.finish(id, JobStatus.FAILED, "Failed", detail)
         }
     }
 
@@ -193,7 +195,7 @@ class DownloadService : Service() {
         val now = System.currentTimeMillis()
         if (now - lastNotifyMs.get() < 1000) return
         lastNotifyMs.set(now)
-        val job = DownloadQueue.get(id) ?: return
+        val job = DownloadQueue.refreshed(id) ?: return
         val manager = getSystemService(NotificationManager::class.java) ?: return
         manager.notify(NOTIFICATION_ID, notification(job))
     }

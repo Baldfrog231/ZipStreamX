@@ -73,6 +73,13 @@ object Errors {
         }
     }
 
+    /** Clear, actionable message for links that serve a page instead of a file. */
+    fun notDirectMessage(detail: String): String =
+        "This is not a direct download link — $detail, not a ZIP or 7z file. " +
+            "To download from it: open this link in ZipStream's built-in browser, " +
+            "open the page there and copy the file's direct download link " +
+            "(usually ending in .zip or .7z), then paste that link here."
+
     /**
      * True when the response is a web page, not an archive: HTML content type,
      * or the body starts like HTML even if the server mislabels the type.

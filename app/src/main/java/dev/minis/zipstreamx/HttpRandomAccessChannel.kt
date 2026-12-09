@@ -83,6 +83,19 @@ class HttpRandomAccessChannel(
         }
     }
 
+    /** Reads (without needing a length) the first bytes of a response body for sniffing. */
+    private fun okhttp3.Response.peekHead(max: Int = 512): ByteArray {
+        val input = body?.byteStream() ?: return ByteArray(0)
+        val buf = ByteArray(max)
+        var n = 0
+        while (n < max) {
+            val r = input.read(buf, n, max - n)
+            if (r < 0) break
+            n += r
+        }
+        return buf.copyOf(n)
+    }
+
     private fun probeSize() {
         executeWithRetry(request("bytes=0-0")).use { response ->
             contentType = response.header("Content-Type")
@@ -90,10 +103,26 @@ class HttpRandomAccessChannel(
                 206 -> {
                     val contentRange = response.header("Content-Range")
                     totalSize = contentRange?.substringAfterLast('/')?.toLongOrNull() ?: -1
-                    if (totalSize < 0) throw DownloadException(
-                        ErrorKind.CORRUPT, "Server sent no size in Content-Range '$contentRange'")
+                    if (totalSize < 0) {
+                        if (Errors.looksLikeHtml(contentType, ByteArray(0))) throw DownloadException(
+                            ErrorKind.NOT_DIRECT,
+                            Errors.notDirectMessage("the server returned a web page ($contentType)"))
+                        throw DownloadException(
+                            ErrorKind.CORRUPT, "Server sent no size in Content-Range '$contentRange'")
+                    }
                 }
                 200 -> {
+                    // A landing/share/error page served with 200: fail here with a clear
+                    // "not a direct link" message instead of downloading the page (or, when
+                    // it has no Content-Length, misreporting it as a ranges problem).
+                    val ct = contentType?.lowercase()
+                    if (ct != null && (ct.contains("html") || ct.startsWith("text/")) &&
+                        Errors.looksLikeHtml(contentType, response.peekHead())
+                    ) {
+                        throw DownloadException(
+                            ErrorKind.NOT_DIRECT,
+                            Errors.notDirectMessage("the server returned a web page ($contentType)"))
+                    }
                     val length = response.body?.contentLength() ?: -1
                     if (length < 0) throw DownloadException(
                         ErrorKind.UNSUPPORTED, "Server does not support ranges and sent no length")

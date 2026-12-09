@@ -176,7 +176,7 @@ object DownloadQueue {
 
     /** Server/landing-page failures often mean the URL isn't a direct file link — say so. */
     private fun withBrowserHint(kind: ErrorKind, reason: String): String =
-        if (kind in setOf(ErrorKind.NOT_DIRECT, ErrorKind.FORBIDDEN, ErrorKind.HTTP) &&
+        if (kind in setOf(ErrorKind.NOT_DIRECT, ErrorKind.FORBIDDEN, ErrorKind.HTTP, ErrorKind.UNSUPPORTED) &&
             "direct" !in reason.lowercase()
         ) "$reason. This link may not be a direct download — try opening it in the built-in browser."
         else reason

@@ -21,6 +21,8 @@ class ErrorsTest {
         assertEquals(ErrorKind.INCOMPLETE, Errors.kindFromMessage("Short read: got 10 of 100 bytes"))
         assertEquals(ErrorKind.NO_SPACE, Errors.kindFromMessage("Not enough free space: needs 2.0 GiB, 1.0 GiB available"))
         assertEquals(ErrorKind.NOT_DIRECT, Errors.kindFromMessage("This link isn't a direct download — it serves a web page"))
+        assertEquals(ErrorKind.NOT_DIRECT, Errors.kindFromMessage(
+            Errors.notDirectMessage("the server returned a web page (text/html; charset=UTF-8)")))
         assertEquals(ErrorKind.NOT_FOUND, Errors.kindFromMessage("HTTP 404 for https://x/y.zip"))
         assertEquals(ErrorKind.NETWORK, Errors.kindFromMessage("Failed to connect: timeout"))
         assertEquals(null, Errors.kindFromMessage("something odd"))

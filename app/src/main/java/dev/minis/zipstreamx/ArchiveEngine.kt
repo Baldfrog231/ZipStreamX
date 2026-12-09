@@ -150,9 +150,8 @@ class ArchiveEngine(
                         head.copyOf(buf.position())
                     }.getOrDefault(magic)
                     if (Errors.looksLikeHtml(channel.contentType, head)) {
-                        callbacks.onError(
-                            "This link isn't a direct download — it serves a web page, not a ZIP/7z file. " +
-                                "Open it in ZipStream's built-in browser and copy the direct download link from there.")
+                        callbacks.onError(Errors.notDirectMessage(
+                            "the server returned a web page (${channel.contentType ?: "HTML"})"))
                     } else {
                         callbacks.onError(
                             "Not a ZIP or 7z archive (magic ${magic.joinToString(" ") { "%02x".format(it) }})")

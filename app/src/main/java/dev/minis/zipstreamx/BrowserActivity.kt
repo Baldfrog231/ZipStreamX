@@ -16,10 +16,13 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import android.app.Dialog
+import android.graphics.drawable.ColorDrawable
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
 import dev.minis.zipstreamx.databinding.ActivityBrowserBinding
+import dev.minis.zipstreamx.databinding.DialogDownloadConfirmBinding
 
 /**
  * In-app browser with a basic ad blocker. The ‹ button goes back to the previous
@@ -42,6 +45,15 @@ class BrowserActivity : AppCompatActivity() {
 
     /** User page already retried by Back and immediately redirected away from again (anti-loop). */
     private var backFallbackFor: String? = null
+
+    /** Pending download confirmation; while shown, further (automatic) download triggers are ignored. */
+    private var downloadDialog: Dialog? = null
+
+    /** Exact return point: scroll offset per user page, restored when Back lands there again. */
+    private val scrollPositions = HashMap<String, Int>()
+    private var pendingRestoreUrl: String? = null
+    private var pendingRestoreY = 0
+    private var lastBlockedToastMs = 0L
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,11 +91,36 @@ class BrowserActivity : AppCompatActivity() {
                     // Same-window pop-ups/redirects to ad hosts: consume the navigation
                     // and stay on the current page instead of being dragged away.
                     if (adblockEnabled && AdBlocker.shouldBlock(uri.toString())) return true
+                    // Direct archive link tapped by the user: WebView would try to
+                    // render/download it itself (bytes flow, nothing lands in the
+                    // queue). Route it to the extractor instead.
+                    val path = uri.path?.lowercase().orEmpty()
+                    if (request.hasGesture() && listOf(".zip", ".7z", ".rar").any(path::endsWith)) {
+                        startBrowserDownload(uri.toString(), view.settings.userAgentString)
+                        return true
+                    }
                     // Only a genuine tap counts as user history. Timer/JS pop-under
                     // redirects fire after the page has settled too, so "settled" must
                     // NOT count — that loops Back between the pop-under landing page
                     // and its registration redirect. The page recorded is the last
                     // *user* page, never the current (possibly ad-hop) view.url.
+                    // Stronger redirect blocker: a settled page timer/script-redirecting
+                    // cross-host (pop-under) is consumed here, so the current page — and
+                    // the exact scroll point on it — stays put instead of being replaced.
+                    val decision = RedirectGuard.decide(
+                        currentHost = AdBlocker.hostOf(view.url ?: userPage.orEmpty()),
+                        targetHost = AdBlocker.hostOf(uri.toString()),
+                        hasGesture = request.hasGesture(),
+                        inUserChain = navFromUser,
+                    )
+                    if (decision == RedirectGuard.Decision.BLOCK) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastBlockedToastMs > 3000) {
+                            lastBlockedToastMs = now
+                            Toast.makeText(this@BrowserActivity, "Blocked unwanted redirect", Toast.LENGTH_SHORT).show()
+                        }
+                        return true
+                    }
                     if (request.hasGesture()) deliberateNavigation(uri.toString())
                     return false
                 }
@@ -104,9 +141,20 @@ class BrowserActivity : AppCompatActivity() {
                 if (url != "about:blank") binding.addressBar.setText(url)
                 // Only a deliberately-started load chain earns "user page" status;
                 // redirect hops that end an undesired chain don't overwrite it.
+                // (Blocked pop-unders never load, so the user page is unchanged.)
                 if (navFromUser && url != "about:blank") {
                     userPage = url
                     navFromUser = false
+                }
+                // Back landed on a remembered page: restore its exact scroll point.
+                // Retry after layout settles, since content height may still grow.
+                if (pendingRestoreUrl == url) {
+                    val y = pendingRestoreY
+                    pendingRestoreUrl = null
+                    view.post {
+                        view.scrollTo(0, y)
+                        view.postDelayed({ view.scrollTo(0, y) }, 300)
+                    }
                 }
                 updateNav()
             }
@@ -132,6 +180,12 @@ class BrowserActivity : AppCompatActivity() {
                 val main = binding.webView
                 val popup = WebView(this@BrowserActivity)
                 popup.settings.javaScriptEnabled = true
+                // Attachment responses in the pop-up fire here, not in
+                // shouldOverrideUrlLoading — without a listener they vanish.
+                popup.setDownloadListener { url, userAgent, _, _, contentLength ->
+                    startBrowserDownload(url, userAgent, contentLength)
+                    popup.post { popup.destroy() }
+                }
                 popup.webViewClient = object : WebViewClient() {
                     private var handled = false
 
@@ -166,18 +220,8 @@ class BrowserActivity : AppCompatActivity() {
             }
         }
 
-        web.setDownloadListener { url, _, _, _, _ ->
-            if (url.startsWith("data:") || url.startsWith("blob:")) {
-                Toast.makeText(this, "This link cannot be downloaded", Toast.LENGTH_SHORT).show()
-                return@setDownloadListener
-            }
-            val cookie = CookieManager.getInstance().getCookie(url)
-            startActivity(
-                Intent(this, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    .putExtra("url", url)
-                    .putExtra("cookie", cookie)
-            )
+        web.setDownloadListener { url, userAgent, _, _, contentLength ->
+            startBrowserDownload(url, userAgent, contentLength)
         }
 
         binding.toolbar.setNavigationOnClickListener { finish() }
@@ -229,6 +273,58 @@ class BrowserActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * A browser download was triggered (tap, pop-up, or a page firing one on its
+     * own): never start it automatically. Ask first — "Download" hands it to the
+     * queue with this browser's cookie/UA (which many hosts require), "Return"
+     * just dismisses and leaves the current page exactly as it is. While the
+     * dialog is up, further triggers are ignored so a page can't stack prompts.
+     */
+    private fun startBrowserDownload(url: String, userAgent: String?, contentLength: Long = -1) {
+        if (url.startsWith("data:") || url.startsWith("blob:")) {
+            Toast.makeText(this, "This link cannot be downloaded", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (downloadDialog?.isShowing == true) return
+        val uri = android.net.Uri.parse(url)
+        val fileName = uri.lastPathSegment?.let { android.net.Uri.decode(it) }
+            ?.takeIf { it.isNotBlank() }
+            ?: url.substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { url }
+        // Capture now: cookies/UA must be the ones this trigger arrived with.
+        val cookie = CookieManager.getInstance().getCookie(url)
+        // App-styled card dialog. Displayed name/source are capped at 20 chars
+        // (+ "...") so a long URL/filename can't take over the prompt.
+        val b = DialogDownloadConfirmBinding.inflate(layoutInflater)
+        b.dialogFileName.text = ProgressFormat.truncate20(fileName)
+        val source = uri.host?.takeIf { it.isNotBlank() } ?: url
+        b.dialogSource.text = "From ${ProgressFormat.truncate20(source)}"
+        if (contentLength > 0) {
+            b.dialogSize.visibility = View.VISIBLE
+            b.dialogSize.text = "Size ${ProgressFormat.formatBytes(contentLength)}"
+        }
+        val dialog = Dialog(this).apply {
+            setContentView(b.root)
+            window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+        }
+        b.dialogDownload.setOnClickListener {
+            dialog.dismiss()
+            Toast.makeText(this, "Downloading $fileName", Toast.LENGTH_LONG).show()
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra("url", url)
+                    .putExtra("auto_download", true)
+                    .putExtra("cookie", cookie)
+                    .putExtra("user_agent", userAgent)
+            )
+        }
+        // Return: refuse this download only — no navigation, page stays open.
+        b.dialogReturn.setOnClickListener { dialog.dismiss() }
+        dialog.setOnDismissListener { if (downloadDialog === dialog) downloadDialog = null }
+        downloadDialog = dialog
+        dialog.show()
+    }
+
     private fun updateAdblockButton() {
         binding.adblockButton.alpha = if (adblockEnabled) 1f else 0.35f
     }
@@ -238,7 +334,15 @@ class BrowserActivity : AppCompatActivity() {
      * whatever ad/redirect hop is currently showing) so Back can return to it, and
      * mark the resulting load chain as user-started.
      */
+    /** Remembers where on the current user page the user had scrolled to. */
+    private fun saveScrollForUserPage() {
+        val page = userPage ?: return
+        scrollPositions[page] = binding.webView.scrollY
+        if (scrollPositions.size > 50) scrollPositions.keys.firstOrNull()?.let { scrollPositions.remove(it) }
+    }
+
     private fun deliberateNavigation(toUrl: String) {
+        saveScrollForUserPage()
         navFromUser = true
         backFallbackFor = null
         // Only ever record leaving a *user* page; if none is known yet, Back's
@@ -266,6 +370,8 @@ class BrowserActivity : AppCompatActivity() {
         when {
             target != null -> {
                 navFromUser = true
+                pendingRestoreUrl = target
+                pendingRestoreY = scrollPositions[target] ?: 0
                 binding.webView.loadUrl(target)
             }
             // Anti-loop: if we already fell back to this user page and it immediately
@@ -275,6 +381,8 @@ class BrowserActivity : AppCompatActivity() {
             user != null && user != binding.webView.url -> {
                 backFallbackFor = user
                 navFromUser = true
+                pendingRestoreUrl = user
+                pendingRestoreY = scrollPositions[user] ?: 0
                 binding.webView.loadUrl(user)
             }
             binding.webView.canGoBack() -> binding.webView.goBack()
@@ -291,7 +399,14 @@ class BrowserActivity : AppCompatActivity() {
         binding.forwardButton.isEnabled = binding.webView.canGoForward()
     }
 
+    override fun onDestroy() {
+        downloadDialog?.dismiss()
+        downloadDialog = null
+        super.onDestroy()
+    }
+
     override fun onPause() {
+        saveScrollForUserPage()
         super.onPause()
         binding.webView.onPause()
     }

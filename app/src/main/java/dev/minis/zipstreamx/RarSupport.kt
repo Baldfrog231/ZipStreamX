@@ -61,6 +61,9 @@ object RarSupport {
     init {
         // Bound Junrar's extraction threads; its default is unbounded.
         System.setProperty("junrar.extractor.max-threads", "2")
+        // Junrar's default 32 KiB pipe makes the copy loop write to MediaStore in
+        // tiny chunks; 1 MiB lets decompression and writing overlap in big writes.
+        System.setProperty("junrar.extractor.buffer-size", "1048576")
     }
 
     /** The 4 GiB default dictionary budget is unsafe for a phone. */

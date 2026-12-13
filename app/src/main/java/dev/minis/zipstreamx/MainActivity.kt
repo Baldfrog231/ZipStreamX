@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity() {
         onOpenBrowser = { url ->
             startActivity(Intent(this, BrowserActivity::class.java).putExtra("url", url))
         },
+        onDeleteFiles = { id, archiveName -> confirmDeleteFiles(id, archiveName) },
     )
 
     private val notificationPermission =
@@ -59,7 +60,13 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { DownloadQueue.jobs.collect { adapter.submit(DownloadQueue.snapshot()) } }
+                launch {
+                    DownloadQueue.jobs.collect {
+                        val snap = DownloadQueue.snapshot()
+                        adapter.submit(snap)
+                        updateReadingCard(snap.firstOrNull { it.reading && it.status == JobStatus.RUNNING })
+                    }
+                }
                 // 1s tick: speeds/ETAs must decay and refresh even when no bytes arrive (stalls).
                 launch {
                     while (true) {
@@ -78,13 +85,77 @@ class MainActivity : AppCompatActivity() {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        intent.getStringExtra("url")?.takeIf { it.isNotBlank() }?.let { binding.linksInput.setText(it) }
+        if (savedInstanceState == null) handleIncoming(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.getStringExtra("url")?.takeIf { it.isNotBlank() }?.let { binding.linksInput.setText(it) }
+        handleIncoming(intent)
+    }
+
+    /** Browser download tap (auto_download) enqueues right away; a bare url is just pasted. */
+    private fun handleIncoming(intent: Intent) {
+        val url = intent.getStringExtra("url")?.takeIf { it.isNotBlank() } ?: return
+        if (!intent.getBooleanExtra("auto_download", false)) {
+            binding.linksInput.setText(url)
+            return
+        }
+        if (Prefs.wifiOnly && !Net.isWifi(this)) {
+            Toast.makeText(this, "Wi-Fi only is on — connect to Wi-Fi first", Toast.LENGTH_LONG).show()
+            binding.linksInput.setText(url)
+            return
+        }
+        val headers = buildMap {
+            intent.getStringExtra("cookie")?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+            intent.getStringExtra("user_agent")?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
+        }
+        if (Prefs.chooseFiles) chooseThenEnqueue(listOf(url), headers) else enqueue(url, headers = headers)
+    }
+
+    /** Reading card (below the queue): shown only while a job scans its archive headers/probe. */
+    private fun updateReadingCard(job: QueueJob?) {
+        if (job == null) {
+            binding.readingCard.visibility = android.view.View.GONE
+            return
+        }
+        binding.readingCard.visibility = android.view.View.VISIBLE
+        binding.readingTitle.text = job.archiveName
+        val percent = if (job.readTotal > 0)
+            ((job.readDone * 100) / job.readTotal).toInt().coerceIn(0, 100) else -1
+        binding.readingProgress.isIndeterminate = percent < 0
+        if (percent >= 0) binding.readingProgress.progress = percent
+        binding.readingStats.text = if (percent >= 0) {
+            "Reading archive… ${ProgressFormat.formatBytes(job.readDone)} / " +
+                "${ProgressFormat.formatBytes(job.readTotal)} · $percent%"
+        } else {
+            "Reading archive…"
+        }
+    }
+
+    /** Finished job card, second action: delete its files from Downloads, then remove the card. */
+    private fun confirmDeleteFiles(id: Long, archiveName: String) {
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle("Delete downloaded files?")
+            .setMessage(
+                "This deletes the files of \"$archiveName\" from Downloads " +
+                    "and removes this entry from the list. This can't be undone.",
+            )
+            .setPositiveButton("Delete files") { _, _ ->
+                lifecycleScope.launch {
+                    val deleted = withContext(Dispatchers.IO) {
+                        MediaStoreSink.deleteArchiveFiles(this@MainActivity, archiveName)
+                    }
+                    DownloadQueue.remove(id)
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (deleted > 0) "Deleted $deleted file(s)" else "No downloaded files found",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            .setNegativeButton("Return", null)
+            .show()
     }
 
     override fun onResume() {
@@ -133,12 +204,15 @@ class MainActivity : AppCompatActivity() {
         if (Prefs.chooseFiles) chooseThenEnqueue(urls) else urls.forEach { enqueue(it) }
     }
 
-    private fun enqueue(url: String, selection: Set<String>? = null) {
-        DownloadQueue.add(url, selection)
-        DownloadService.kick(this)
+    private fun enqueue(url: String, selection: Set<String>? = null, headers: Map<String, String> = emptyMap()) {
+        val id = DownloadQueue.add(url, selection, headers)
+        if (!DownloadService.kick(this)) {
+            // Blocked background start: fail visibly instead of stranding a QUEUED job.
+            DownloadQueue.finish(id, JobStatus.FAILED, "Failed", "Couldn't start the download service — tap retry")
+        }
     }
 
-    private fun chooseThenEnqueue(urls: List<String>) {
+    private fun chooseThenEnqueue(urls: List<String>, headers: Map<String, String> = emptyMap()) {
         lifecycleScope.launch {
             for (url in urls) {
                 val name = DownloadQueue.archiveName(url)
@@ -149,16 +223,23 @@ class MainActivity : AppCompatActivity() {
                     "Reading file list of $fileName…",
                     Toast.LENGTH_SHORT,
                 ).show()
+                binding.freeSpace.text = "Reading file list of $fileName…"
                 val entries = withContext(Dispatchers.IO) {
-                    ArchiveEngine.listEntries(url, cacheDir, Prefs.parseHeaders(), Prefs.parallelConnections)
+                    ArchiveEngine.listEntries(url, cacheDir, Prefs.parseHeaders() + headers, Prefs.parallelConnections) { done, total ->
+                        binding.freeSpace.post {
+                            binding.freeSpace.text =
+                                "Reading file list… ${Formatter.formatFileSize(this@MainActivity, done)} / ${Formatter.formatFileSize(this@MainActivity, total)}"
+                        }
+                    }
                 }
+                updateFreeSpace()
                 if (entries.isNullOrEmpty()) {
                     // Unreadable or encrypted index: keep every file.
-                    enqueue(url)
+                    enqueue(url, headers = headers)
                     continue
                 }
                 val chosen = pickEntries(name, entries)
-                if (chosen != null) enqueue(url, chosen)
+                if (chosen != null) enqueue(url, chosen, headers)
             }
         }
     }

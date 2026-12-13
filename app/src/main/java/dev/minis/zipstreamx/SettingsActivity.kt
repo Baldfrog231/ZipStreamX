@@ -1,8 +1,12 @@
 package dev.minis.zipstreamx
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
 import android.os.StatFs
+import android.provider.Settings
 import android.text.format.Formatter
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
@@ -92,5 +96,27 @@ class SettingsActivity : AppCompatActivity() {
             "?"
         }
         binding.settingsFreeSpace.text = "$available free on your phone"
+
+        binding.batteryButton.setOnClickListener {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                .setData(Uri.parse("package:$packageName"))
+            runCatching { startActivity(intent) }.onFailure {
+                runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+            }
+        }
+        updateBatteryButton()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::binding.isInitialized) updateBatteryButton()
+    }
+
+    private fun updateBatteryButton() {
+        val ignoring = getSystemService(PowerManager::class.java)
+            ?.isIgnoringBatteryOptimizations(packageName) == true
+        binding.batteryButton.text =
+            if (ignoring) "Battery optimization off ✓" else "Allow unrestricted battery"
+        binding.batteryButton.isEnabled = !ignoring
     }
 }

@@ -6,7 +6,9 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
@@ -29,13 +31,13 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "downloads"
         private const val NOTIFICATION_ID = 42
 
-        /** Starts the queue workers (jobs are added to [DownloadQueue] beforehand). */
-        fun kick(context: Context) {
+        /** Starts the queue workers (jobs are added to [DownloadQueue] beforehand). False = start blocked. */
+        fun kick(context: Context): Boolean = runCatching {
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, DownloadService::class.java).setAction(ACTION_KICK),
             )
-        }
+        }.isSuccess
 
         fun cancel(context: Context, id: Long) {
             context.startService(
@@ -44,16 +46,51 @@ class DownloadService : Service() {
         }
 
         fun retry(context: Context, id: Long) {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, DownloadService::class.java).setAction(ACTION_RETRY).putExtra(EXTRA_ID, id),
-            )
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, DownloadService::class.java).setAction(ACTION_RETRY).putExtra(EXTRA_ID, id),
+                )
+            }.onFailure {
+                android.widget.Toast.makeText(context, "Couldn't restart download — open the app and tap retry again", android.widget.Toast.LENGTH_LONG).show()
+            }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val workerLock = Any()
     private var activeWorkers = 0
+
+    // Held only while workers run: without them the CPU/Wi-Fi can sleep between
+    // packets (screen off / app backgrounded) and throughput collapses even
+    // though the foreground service keeps the process alive.
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private fun acquireLocks() {
+        synchronized(workerLock) {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ZipStreamX:download")
+                ?.apply { setReferenceCounted(false); acquire() }
+            val wm = getSystemService(WifiManager::class.java)
+            @Suppress("DEPRECATION")
+            val type = if (android.os.Build.VERSION.SDK_INT >= 29)
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL
+            @Suppress("DEPRECATION")
+            wifiLock = wm?.createWifiLock(type, "ZipStreamX:download")
+                ?.apply { setReferenceCounted(false); acquire() }
+        }
+    }
+
+    private fun releaseLocks() {
+        synchronized(workerLock) {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+            runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+            wakeLock = null
+            wifiLock = null
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -72,6 +109,7 @@ class DownloadService : Service() {
     private fun startWorkers() {
         if (!DownloadQueue.hasQueued()) return
         ensureForeground()
+        acquireLocks()
         val want = Prefs.simultaneousDownloads.coerceIn(1, 4)
         synchronized(workerLock) {
             while (activeWorkers < want && DownloadQueue.hasQueued()) {
@@ -93,6 +131,7 @@ class DownloadService : Service() {
                 activeWorkers == 0 && !DownloadQueue.hasQueued()
             }
             if (idle) withContext(Dispatchers.Main) {
+                releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -102,7 +141,7 @@ class DownloadService : Service() {
     private suspend fun runJob(job: QueueJob) = withContext(Dispatchers.IO) {
         val id = job.id
         val options = DownloadOptions(
-            headers = Prefs.parseHeaders(),
+            headers = Prefs.parseHeaders() + job.headers,
             onlyFiles = Prefs.parseOnlyFiles(),
             selection = job.selection,
             checkFreeSpace = Prefs.checkFreeSpace,
@@ -123,6 +162,11 @@ class DownloadService : Service() {
                 callbacks = object : ArchiveEngine.Callbacks {
                     override fun onTotals(totalBytes: Long) {
                         DownloadQueue.totals(id, totalBytes)
+                    }
+
+                    override fun onReadingProgress(done: Long, total: Long) {
+                        DownloadQueue.readingProgress(id, done, total)
+                        refreshNotification(id)
                     }
 
                     override fun onEntryStarted(name: String, size: Long) {
@@ -185,7 +229,10 @@ class DownloadService : Service() {
                     .apply { description = getString(R.string.download_channel_desc) }
             )
         }
-        startForeground(NOTIFICATION_ID, notification())
+        startForeground(
+            NOTIFICATION_ID, notification(),
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
     }
 
     private val lastNotifyMs = java.util.concurrent.atomic.AtomicLong(0)
@@ -207,6 +254,12 @@ class DownloadService : Service() {
             ProgressFormat.etaSeconds(job.totalSize - job.totalWritten, job.speedBps) else -1
         val text = if (job == null) getString(R.string.download_running) else buildString {
             append(job.archiveName)
+            if (job.reading) {
+                append(" · Reading archive")
+                if (job.readTotal > 0) append(" · ").append(ProgressFormat.formatBytes(job.readDone))
+                    .append("/").append(ProgressFormat.formatBytes(job.readTotal))
+                return@buildString
+            }
             append(" · ").append(ProgressFormat.formatSpeed(job.speedBps))
             if (job.totalSize > 0) {
                 append(" · ").append(ProgressFormat.formatBytes(job.totalWritten))
@@ -225,6 +278,7 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
+        releaseLocks()
         scope.cancel()
         super.onDestroy()
     }

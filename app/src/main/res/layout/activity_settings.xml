@@ -272,6 +272,31 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
+            <!-- Background speed -->
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <LinearLayout style="@style/CardBody">
+
+                    <TextView style="@style/CardTitle" android:text="Background speed" />
+
+                    <TextView
+                        style="@style/CardBodyText"
+                        android:text="Some phones slow downloads drastically when ZipStreamX is not on screen. Exempting it from battery optimization stops the system throttling it in the background." />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/batteryButton"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:text="Allow unrestricted battery"
+                        android:textAllCaps="false" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
             <!-- Destination -->
             <com.google.android.material.card.MaterialCardView
                 style="@style/Card"

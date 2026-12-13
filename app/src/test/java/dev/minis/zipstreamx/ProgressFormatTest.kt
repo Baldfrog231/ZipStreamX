@@ -30,6 +30,12 @@ class ProgressFormatTest {
         assertEquals(0L, t.speedAt(3_500_000, 60_000))
     }
 
+    @Test fun truncate20() {
+        assertEquals("short.zip", ProgressFormat.truncate20("short.zip"))
+        assertEquals("12345678901234567890", ProgressFormat.truncate20("12345678901234567890"))
+        assertEquals("12345678901234567890...", ProgressFormat.truncate20("123456789012345678901"))
+    }
+
     @Test fun eta() {
         assertEquals(10L, ProgressFormat.etaSeconds(1000, 100))
         assertEquals(-1L, ProgressFormat.etaSeconds(1000, 0))

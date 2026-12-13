@@ -14,6 +14,10 @@ object ProgressFormat {
         return String.format("%.1f %s", value, units[unit])
     }
 
+    /** Display cap: anything over 20 chars is shown as its first 20 chars + "...". */
+    fun truncate20(text: String): String =
+        if (text.length <= 20) text else text.take(20) + "..."
+
     /** Speed as bytes/sec, e.g. "12.3 MB/s" (bytes shown decimal-style label via MiB). */
     fun formatSpeed(bytesPerSecond: Long): String =
         if (bytesPerSecond <= 0) "—" else "${formatBytes(bytesPerSecond)}/s"

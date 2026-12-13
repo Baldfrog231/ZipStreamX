@@ -12,6 +12,8 @@ data class QueueJob(
     val url: String,
     val archiveName: String,
     val selection: Set<String>? = null,
+    /** Extra request headers (e.g. browser cookie/UA for in-app-browser downloads). Not persisted to history. */
+    val headers: Map<String, String> = emptyMap(),
     val status: JobStatus = JobStatus.QUEUED,
     val message: String = "Queued",
     val filesTotal: Int = 0,
@@ -20,6 +22,10 @@ data class QueueJob(
     val currentFile: String = "",
     val currentWritten: Long = 0,
     val currentSize: Long = 0,
+    /** True during the pre-extraction scan (probe download / header scan). */
+    val reading: Boolean = false,
+    val readDone: Long = 0,
+    val readTotal: Long = 0,
     /** Smoothed output speed while running (bytes/sec). */
     val speedBps: Long = 0,
     /** Cumulative bytes written across all entries of this job. */
@@ -59,10 +65,10 @@ object DownloadQueue {
         _jobs.value = _jobs.value.map { if (it.id == id) transform(it) else it }
     }
 
-    fun add(url: String, selection: Set<String>? = null): Long = synchronized(lock) {
+    fun add(url: String, selection: Set<String>? = null, headers: Map<String, String> = emptyMap()): Long = synchronized(lock) {
         val id = nextId++
         cancelFlags[id] = AtomicBoolean(false)
-        _jobs.value = _jobs.value + QueueJob(id, url, archiveName(url), selection)
+        _jobs.value = _jobs.value + QueueJob(id, url, archiveName(url), selection, headers)
         id
     }
 
@@ -91,6 +97,7 @@ object DownloadQueue {
             if (it.status == JobStatus.FAILED || it.status == JobStatus.CANCELLED)
                 it.copy(
                     status = JobStatus.QUEUED, message = "Queued", error = null, errors = emptyList(),
+                    reading = false, readDone = 0, readTotal = 0,
                     speedBps = 0, totalWritten = 0, totalSize = 0,
                     currentWritten = 0, currentSize = 0, currentFile = "",
                 )
@@ -113,10 +120,16 @@ object DownloadQueue {
 
     fun message(id: Long, text: String) = update(id) { it.copy(message = text) }
 
+    /** Pre-extraction scan progress (probe / header scan) for the reading card. */
+    fun readingProgress(id: Long, done: Long, total: Long) = update(id) {
+        it.copy(reading = true, readDone = done, readTotal = total, message = "Reading archive…")
+    }
+
     fun entryStarted(id: Long) {
         // New entry: reset only the per-entry counter; cumulative speed window continues across files.
+        // First entry also ends the reading phase.
         synchronized(stateFor(id)) { stateFor(id).lastEntryWritten = 0 }
-        update(id) { it.copy(filesTotal = it.filesTotal + 1) }
+        update(id) { it.copy(filesTotal = it.filesTotal + 1, reading = false, readDone = 0, readTotal = 0) }
     }
 
     /** Exact total (sum of entry sizes) when the engine can compute it upfront. */
@@ -207,7 +220,7 @@ object DownloadQueue {
 
     fun finish(id: Long, status: JobStatus, message: String, error: String? = null) {
         speedStates.remove(id)
-        update(id) { it.copy(status = status, message = message, error = error, speedBps = 0) }
+        update(id) { it.copy(status = status, message = message, error = error, speedBps = 0, reading = false) }
         persistHistory()
     }
 

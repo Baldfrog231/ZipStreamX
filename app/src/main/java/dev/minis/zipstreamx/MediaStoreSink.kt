@@ -1,5 +1,6 @@
 package dev.minis.zipstreamx
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -57,6 +58,32 @@ class MediaStoreSink(
                 }
             }
             return false
+        }
+
+        /** Deletes every downloaded file of [archiveName] (its Download/ZipStream/<name>/ tree). */
+        fun deleteArchiveFiles(context: Context, archiveName: String): Int {
+            val folder = ILLEGAL.replace(archiveName, "_")
+            if (folder.isBlank()) return 0
+            val prefix = "${Environment.DIRECTORY_DOWNLOADS}/ZipStream/$folder/"
+            // LIKE wildcards in the folder name must not widen the match.
+            val pattern = prefix
+                .replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            val ids = mutableListOf<Long>()
+            context.contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\'",
+                arrayOf(pattern),
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) ids += cursor.getLong(0)
+            }
+            var deleted = 0
+            ids.forEach { id ->
+                val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                if (context.contentResolver.delete(uri, null, null) > 0) deleted++
+            }
+            return deleted
         }
     }
 

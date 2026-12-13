@@ -11,6 +11,7 @@ class QueueAdapter(
     private val onRetry: (Long) -> Unit,
     private val onDelete: (Long) -> Unit,
     private val onOpenBrowser: (String) -> Unit = {},
+    private val onDeleteFiles: (Long, String) -> Unit = { _, _ -> },
 ) : RecyclerView.Adapter<QueueAdapter.Holder>() {
 
     private var items: List<QueueJob> = emptyList()
@@ -130,9 +131,11 @@ class QueueAdapter(
             JobStatus.DONE -> b.actionButton.visibility = View.GONE
         }
 
-        // Finished jobs can be removed from the list/history.
-        b.deleteButton.visibility =
-            if (job.status == JobStatus.QUEUED || job.status == JobStatus.RUNNING) View.GONE else View.VISIBLE
+        // Finished jobs can be removed from the list/history, or also delete their files.
+        val finished = job.status != JobStatus.QUEUED && job.status != JobStatus.RUNNING
+        b.deleteButton.visibility = if (finished) View.VISIBLE else View.GONE
         b.deleteButton.setOnClickListener { onDelete(job.id) }
+        b.deleteFilesButton.visibility = if (finished) View.VISIBLE else View.GONE
+        b.deleteFilesButton.setOnClickListener { onDeleteFiles(job.id, job.archiveName) }
     }
 }

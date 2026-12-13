@@ -52,6 +52,18 @@
                 android:text="🗑"
                 android:textColor="@color/text_secondary"
                 android:textSize="16sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/deleteFilesButton"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="44dp"
+                android:text="Delete files"
+                android:textAllCaps="false"
+                android:textColor="@color/error"
+                android:textSize="12sp"
+                android:visibility="gone" />
         </LinearLayout>
 
         <TextView

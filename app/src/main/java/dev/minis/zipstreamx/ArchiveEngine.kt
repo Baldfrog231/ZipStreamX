@@ -36,6 +36,8 @@ class ArchiveEngine(
     interface Callbacks {
         /** Exact sum of wanted entry sizes, when computable upfront (0 = unknown). */
         fun onTotals(totalBytes: Long) {}
+        /** Pre-extraction scan progress (probe download / header scan): offset reached of total. */
+        fun onReadingProgress(done: Long, total: Long) {}
         fun onEntryStarted(name: String, size: Long)
         fun onEntryProgress(name: String, written: Long, size: Long)
         fun onEntryFinished(name: String)
@@ -75,12 +77,13 @@ class ArchiveEngine(
             cacheDir: File,
             headers: Map<String, String>,
             connections: Int,
+            onProgress: ((done: Long, total: Long) -> Unit)? = null,
         ): List<Pair<String, Long>>? {
             val cache = File(cacheDir, "listing-cache.bin")
             cache.parentFile?.mkdirs()
             if (cache.exists()) cache.delete()
             return try {
-                HttpRandomAccessChannel(url, cache, headers = headers, connections = connections).use { channel ->
+                HttpRandomAccessChannel(url, cache, headers = headers, connections = connections, onProbeProgress = onProgress, onReadProgress = onProgress).use { channel ->
                     val magic = ByteArray(8)
                     channel.read(ByteBuffer.wrap(magic))
                     channel.position(0)
@@ -153,7 +156,12 @@ class ArchiveEngine(
             headers = options.headers,
             connections = options.connections,
             avoidRateLimits = options.avoidRateLimits,
+            // Reading phase: no-Range probe downloads the whole body; range servers scan
+            // headers by seeking. Both report an offset reached -> drive the reading card.
+            onProbeProgress = { done, total -> callbacks.onReadingProgress(done, total) },
+            onReadProgress = { done, total -> callbacks.onReadingProgress(done, total) },
         ).use { channel ->
+            callbacks.onReadingProgress(0, channel.size())
             val magic = ByteArray(8)
             channel.read(ByteBuffer.wrap(magic))
             channel.position(0)
@@ -200,6 +208,7 @@ class ArchiveEngine(
         ZipFile.builder().setSeekableByteChannel(channel).get().use { zip ->
             // Collect first: central-directory metadata is cheap and lets us report the exact total.
             val entries = zip.entries.toList().filter { !it.isDirectory && wanted(it.name) }
+            channel.reportProgress = false
             if (entries.isNotEmpty() && entries.all { it.size >= 0 }) {
                 callbacks.onTotals(entries.sumOf { it.size })
             }
@@ -237,6 +246,7 @@ class ArchiveEngine(
             return
         }
         sevenZ.use { archive ->
+            channel.reportProgress = false
             // Header is already parsed: same reflection as listing, for an exact total.
             runCatching {
                 val archiveField = SevenZFile::class.java.getDeclaredField("archive")
@@ -251,6 +261,14 @@ class ArchiveEngine(
                     callbacks.onTotals(files.sumOf { it.size })
                 }
             }
+            // Native liblzma decode (same commons-compress parsing): pure-Java LZMA
+            // sustains only ~2 MiB/s here. Falls back to the loop below when the
+            // archive shape/coders aren't supported natively.
+            if (NativeLzma.ensureLoaded() &&
+                runCatching { extractSevenZNative(archive, channel) }
+                    .onFailure { NativeLzma.lastFailure = "exception: $it" }
+                    .getOrDefault(false)
+            ) return
             while (true) {
                 if (callbacks.isCancelled()) return
                 val entry = try {
@@ -284,6 +302,205 @@ class ArchiveEngine(
         }
     }
 
+    /**
+     * Native-decode path: commons-compress parses the archive (folders/coders/
+     * stream map via reflection, same as listing), liblzma decodes each folder's
+     * packed stream. Returns false — before writing anything — when the archive
+     * shape or coder chain isn't supported, so the caller falls back to the
+     * pure-Java loop above. Per-entry failures inside a folder are reported
+     * like the legacy path.
+     */
+    private fun extractSevenZNative(sevenZ: SevenZFile, channel: HttpRandomAccessChannel): Boolean {
+        fun failNative(reason: String): Boolean { NativeLzma.lastFailure = reason; return false }
+        val archive = reflectField(sevenZ, "archive") ?: return failNative("no-archive")
+        if (reflectField(archive, "streamMap") == null) {
+            val m = sevenZ.javaClass.getDeclaredMethod("calculateStreamMap", archive.javaClass)
+            m.isAccessible = true
+            m.invoke(sevenZ, archive)
+        }
+        val streamMap = reflectField(archive, "streamMap") ?: return failNative("check2")
+        val folders = reflectField(archive, "folders") as? Array<*> ?: return failNative("check3")
+        val packSizes = reflectField(archive, "packSizes") as? LongArray ?: return failNative("check4")
+        val packOffsets = reflectField(streamMap, "packStreamOffsets") as? LongArray ?: return failNative("check5")
+        val fileFolder = reflectField(streamMap, "fileFolderIndex") as? IntArray ?: return failNative("check6")
+        val folderFirstPackStream = reflectField(streamMap, "folderFirstPackStreamIndex") as? IntArray
+            ?: return failNative("check6b")
+        val files = reflectField(archive, "files") as? Array<*> ?: return failNative("check7")
+
+        data class EntryInfo(val index: Int, val name: String, val size: Long, val folder: Int)
+        val entries = files.mapIndexedNotNull { i, file ->
+            val f = file ?: return@mapIndexedNotNull null
+            val isDir = reflectField(f, "isDirectory") as? Boolean ?: return@mapIndexedNotNull null
+            if (isDir) return@mapIndexedNotNull null
+            val hasStream = reflectField(f, "hasStream") as? Boolean ?: return failNative("check8")
+            EntryInfo(i, f.javaClass.getMethod("getName").invoke(f) as String, f.javaClass.getMethod("getSize").invoke(f) as Long, if (hasStream) fileFolder.getOrElse(i) { -1 } else -1)
+                .also { if (reflectField(f, "isAntiItem") == true) return failNative("check9") }
+        }
+
+        // Pre-validate every needed folder: single packed stream, supported coders.
+        data class FolderPlan(val folder: Int, val filters: List<Pair<Long, ByteArray>>, val offset: Long, val packSize: Long)
+        val plans = HashMap<Int, FolderPlan>()
+        for (e in entries) {
+            if (e.folder < 0) continue
+            if (!wanted(e.name.replace('\\', '/'))) continue
+            if (plans.containsKey(e.folder)) continue
+            val folder = folders[e.folder]
+            val packedStreams = reflectField(folder, "packedStreams") as? LongArray ?: return failNative("check10")
+            if (packedStreams.size != 1) return failNative("check11")
+            // Absolute stream index (packedStreams holds per-folder offsets), and
+            // pack streams sit after the 32-byte signature header + packPos.
+            val streamIdx = folderFirstPackStream[e.folder] + packedStreams[0].toInt()
+            val coders = invokeMethod(folder, "getOrderedCoders") as? Iterable<*> ?: return failNative("check12")
+            val filters = mutableListOf<Pair<Long, ByteArray>>()
+            for (coder in coders) {
+                val id = reflectField(coder, "decompressionMethodId") as? ByteArray ?: return failNative("check13")
+                val props = reflectField(coder, "properties") as? ByteArray ?: ByteArray(0)
+                when (val mapped = mapCoderToFilter(id, props)) {
+                    is CoderMapping.Filter -> filters += mapped.filter
+                    CoderMapping.Copy -> Unit
+                    CoderMapping.Unsupported -> return failNative("check14")
+                }
+            }
+            // liblzma takes the chain in encoding order (pre-filters first,
+            // LZMA last); commons-compress lists coders in decode order.
+            val liblzmaFilters = filters.reversed()
+            // Probe-open the native decoder so a bad chain fails before any output.
+            try {
+                NativeLzmaInputStream(java.io.ByteArrayInputStream(ByteArray(0)), liblzmaFilters).use { }
+            } catch (ex: Exception) {
+                return failNative("check15")
+            }
+            val packPos = (reflectField(archive, "packPos") as? Long) ?: 0L
+            plans[e.folder] = FolderPlan(e.folder, liblzmaFilters, 32L + packPos + packOffsets[streamIdx], packSizes[streamIdx])
+        }
+
+        for (folderIdx in plans.keys.sorted()) {
+            if (callbacks.isCancelled()) return true
+            val plan = plans.getValue(folderIdx)
+            val bounded = BoundedChannelInputStream(channel, plan.offset, plan.packSize)
+            val decoded: InputStream = if (plan.filters.isEmpty()) bounded
+            else NativeLzmaInputStream(bounded, plan.filters)
+            decoded.use { stream ->
+                for (e in entries.filter { it.folder == folderIdx }) {
+                    if (callbacks.isCancelled()) return true
+                    val name = e.name.replace('\\', '/')
+                    if (!wanted(name)) { skipFully(stream, e.size); continue }
+                    callbacks.onEntryStarted(name, e.size)
+                    if (options.checkFreeSpace && e.size > freeSpace()) {
+                        callbacks.onEntryFailed(name, noSpaceDetail(e.size), ErrorKind.NO_SPACE)
+                        skipFully(stream, e.size)
+                        continue
+                    }
+                    val out = sinkFactory(name, e.size)
+                    if (out == null) {
+                        callbacks.onEntrySkipped(name)
+                        skipFully(stream, e.size)
+                        continue
+                    }
+                    try {
+                        copyEntry(name, LimitedInputStream(stream, e.size), e.size, out)
+                        callbacks.onEntryFinished(name)
+                    } catch (ex: Exception) {
+                        callbacks.onEntryFailed(name, ex.message ?: ex.javaClass.simpleName, Errors.kindOf(ex))
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private sealed interface CoderMapping {
+        data class Filter(val filter: Pair<Long, ByteArray>) : CoderMapping
+        data object Copy : CoderMapping
+        data object Unsupported : CoderMapping
+    }
+
+    /** 7z coder ID -> liblzma filter (id, properties). IDs verified against commons-compress SevenZMethod. */
+    private fun mapCoderToFilter(id: ByteArray, props: ByteArray): CoderMapping {
+        fun hex() = id.joinToString("") { "%02X".format(it) }
+        return when (hex()) {
+            "00" -> CoderMapping.Copy
+            "030101" -> if (props.size >= 5) CoderMapping.Filter(NativeLzma.FILTER_LZMA1 to props)
+                else CoderMapping.Unsupported
+            "21" -> CoderMapping.Filter(NativeLzma.FILTER_LZMA2 to props)
+            "03" -> CoderMapping.Filter(NativeLzma.FILTER_DELTA to props)
+            "03030103" -> CoderMapping.Filter(NativeLzma.FILTER_X86 to props)
+            "03030205" -> CoderMapping.Filter(NativeLzma.FILTER_POWERPC to props)
+            "03030401" -> CoderMapping.Filter(NativeLzma.FILTER_IA64 to props)
+            "03030501" -> CoderMapping.Filter(NativeLzma.FILTER_ARM to props)
+            "03030701" -> CoderMapping.Filter(NativeLzma.FILTER_ARMTHUMB to props)
+            "03030805" -> CoderMapping.Filter(NativeLzma.FILTER_SPARC to props)
+            else -> CoderMapping.Unsupported
+        }
+    }
+
+    private fun reflectField(obj: Any?, name: String): Any? {
+        if (obj == null) return null
+        return try {
+            val f = obj.javaClass.getDeclaredField(name)
+            f.isAccessible = true
+            f.get(obj)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun invokeMethod(obj: Any?, name: String): Any? {
+        if (obj == null) return null
+        return try {
+            val m = obj.javaClass.getDeclaredMethod(name)
+            m.isAccessible = true
+            m.invoke(obj)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun skipFully(input: InputStream, size: Long) {
+        if (size <= 0) return
+        val buf = ByteArray(64 * 1024)
+        var remaining = size
+        while (remaining > 0) {
+            val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+            if (n < 0) return
+            remaining -= n
+        }
+    }
+
+    /** Reads a bounded range of the HTTP channel as a stream (single-threaded decode use). */
+    private class BoundedChannelInputStream(
+        private val channel: HttpRandomAccessChannel, start: Long, size: Long,
+    ) : InputStream() {
+        private var remaining = size
+        init { channel.position(start) }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (remaining <= 0 || len == 0) return if (len == 0) 0 else -1
+            val n = channel.read(ByteBuffer.wrap(b, off, minOf(len.toLong(), remaining).toInt()))
+            if (n > 0) remaining -= n
+            return n
+        }
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xFF
+        }
+    }
+
+    /** Limits [input] to [limit] bytes (one file's slice of a folder stream). */
+    private class LimitedInputStream(private val input: InputStream, limit: Long) : InputStream() {
+        private var remaining = limit
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (remaining <= 0) return -1
+            if (len == 0) return 0
+            val n = input.read(b, off, minOf(len.toLong(), remaining).toInt())
+            if (n > 0) remaining -= n
+            return n
+        }
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xFF
+        }
+    }
+
     private fun extractRar(channel: HttpRandomAccessChannel) {
         val archive = try {
             openRar(channel)
@@ -292,6 +509,7 @@ class ArchiveEngine(
             return
         }
         archive.use { ar ->
+            channel.reportProgress = false
             val files = ar.fileHeaders.filter {
                 !it.isDirectory && wanted(it.fileName.replace('\\', '/'))
             }

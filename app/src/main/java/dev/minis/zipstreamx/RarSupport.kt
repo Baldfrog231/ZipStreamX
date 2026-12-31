@@ -8,9 +8,14 @@ import com.github.junrar.volume.VolumeManager
 import java.io.EOFException
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
 
-/** Exposes one HTTP range-backed channel as the only volume Junrar is allowed to read. */
-class HttpVolumeManager(private val channel: HttpRandomAccessChannel) : VolumeManager {
+/**
+ * Exposes one range-backed channel as the only volume Junrar is allowed to read.
+ * For multi-part sets the channel is the concatenation of all volumes, so
+ * Junrar never needs a second volume.
+ */
+class HttpVolumeManager(private val channel: SeekableByteChannel) : VolumeManager {
     override fun nextVolume(archive: Archive, lastVolume: Volume?): Volume {
         if (lastVolume != null) {
             throw IOException("Multi-volume RAR: continuation volume not available from a single link")
@@ -24,8 +29,8 @@ class HttpVolumeManager(private val channel: HttpRandomAccessChannel) : VolumeMa
     }
 }
 
-/** Junrar's seekable-channel interface, delegated to the existing HTTP range channel. */
-class RarSeekableChannel(private val channel: HttpRandomAccessChannel) : SeekableReadOnlyByteChannel {
+/** Junrar's seekable-channel interface, delegated to the existing range channel. */
+class RarSeekableChannel(private val channel: SeekableByteChannel) : SeekableReadOnlyByteChannel {
     override fun getPosition(): Long = channel.position()
 
     override fun setPosition(pos: Long) {
@@ -67,7 +72,7 @@ object RarSupport {
     }
 
     /** The 4 GiB default dictionary budget is unsafe for a phone. */
-    fun open(channel: HttpRandomAccessChannel): Archive = Archive(
+    fun open(channel: SeekableByteChannel): Archive = Archive(
         HttpVolumeManager(channel),
         ArchiveOptions.builder().maxDictionarySize(128L * 1024 * 1024).build(),
     )

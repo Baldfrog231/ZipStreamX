@@ -11,6 +11,10 @@ network, then downloads and unpacks each file straight into
 
 ## Features
 - Streaming extraction of **ZIP / ZIP64**, **7z** and **RAR** over HTTP Range requests
+- **Multi-part archives**: paste several links at once (one per line or
+  space-separated, mirrors on different hosts welcome) — `*.part1.rar`,
+  `*.zip.001`, `*.z01` + `*.zip` and `*.rar` + `*.r00` sets are detected and
+  queued as one archive, parts are read as a single concatenated stream
 - **Native LZMA decoding for 7z** (liblzma via JNI: LZMA1/LZMA2 + BCJ + Delta),
   with the pure-Java decoder as automatic fallback — extraction is no longer
   bottlenecked at ~2 MiB/s by Java LZMA

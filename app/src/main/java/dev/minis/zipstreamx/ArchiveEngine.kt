@@ -8,6 +8,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.zip.ZipFile
@@ -26,7 +27,8 @@ data class DownloadOptions(
  * from [sinkFactory]. Supports ZIP/ZIP64, 7z (LZMA/LZMA2/BZip2/Deflate...) and RAR.
  */
 class ArchiveEngine(
-    private val url: String,
+    /** One link for a plain archive; several links (in part order) for a multi-part set. */
+    private val urls: List<String>,
     private val cacheDir: File,
     private val sinkFactory: (entryName: String, size: Long) -> OutputStream?,
     private val callbacks: Callbacks,
@@ -73,7 +75,7 @@ class ArchiveEngine(
          * Null when the archive is unreadable or encrypted.
          */
         fun listEntries(
-            url: String,
+            urls: List<String>,
             cacheDir: File,
             headers: Map<String, String>,
             connections: Int,
@@ -82,8 +84,9 @@ class ArchiveEngine(
             val cache = File(cacheDir, "listing-cache.bin")
             cache.parentFile?.mkdirs()
             if (cache.exists()) cache.delete()
+            if (urls.size > 1) deletePartCaches(cacheDir, urls)
             return try {
-                HttpRandomAccessChannel(url, cache, headers = headers, connections = connections, onProbeProgress = onProgress, onReadProgress = onProgress).use { channel ->
+                openChannel(urls, cacheDir, cache, headers, connections, onProgress, onProgress).use { channel ->
                     val magic = ByteArray(8)
                     channel.read(ByteBuffer.wrap(magic))
                     channel.position(0)
@@ -98,10 +101,51 @@ class ArchiveEngine(
                 null
             } finally {
                 cache.delete()
+                if (urls.size > 1) deletePartCaches(cacheDir, urls)
             }
         }
 
-        private fun listZip(channel: HttpRandomAccessChannel): List<Pair<String, Long>> =
+        /**
+         * Builds the read channel for one link, or the concatenation of all
+         * parts for a multi-part set. [cacheFile] is the single-file cache;
+         * multi-part channels keep one cache file per part under [cacheDir].
+         */
+        fun openChannel(
+            urls: List<String>,
+            cacheDir: File,
+            cacheFile: File,
+            headers: Map<String, String>,
+            connections: Int,
+            onProbeProgress: ((done: Long, total: Long) -> Unit)? = null,
+            onReadProgress: ((done: Long, total: Long) -> Unit)? = null,
+            avoidRateLimits: Boolean = true,
+        ): SeekableByteChannel =
+            if (urls.size <= 1) {
+                HttpRandomAccessChannel(
+                    urls.first(), cacheFile,
+                    headers = headers, connections = connections,
+                    avoidRateLimits = avoidRateLimits,
+                    onProbeProgress = onProbeProgress, onReadProgress = onReadProgress,
+                )
+            } else {
+                MultiPartChannel(
+                    urls = urls, cacheDir = partCacheDir(cacheDir, urls),
+                    headers = headers, connections = connections,
+                    avoidRateLimits = avoidRateLimits,
+                    onReadProgress = onReadProgress,
+                )
+            }
+
+        /** Per-set cache directory for multi-part caches (concurrent jobs must not collide). */
+        fun partCacheDir(cacheDir: File, urls: List<String>): File =
+            File(cacheDir, "mp-" + urls.hashCode())
+
+        fun deletePartCaches(cacheDir: File, urls: List<String>) {
+            partCacheDir(cacheDir, urls).listFiles()?.forEach { it.delete() }
+            partCacheDir(cacheDir, urls).delete()
+        }
+
+        private fun listZip(channel: SeekableByteChannel): List<Pair<String, Long>> =
             ZipFile.builder().setSeekableByteChannel(channel).get().use { zip ->
                 val out = mutableListOf<Pair<String, Long>>()
                 val entries = zip.entries
@@ -117,7 +161,7 @@ class ArchiveEngine(
          * the package-private Archive.files array. Reading them there lists the archive
          * without decompressing a single file's data.
          */
-        private fun listSevenZ(channel: HttpRandomAccessChannel): List<Pair<String, Long>>? {
+        private fun listSevenZ(channel: SeekableByteChannel): List<Pair<String, Long>>? {
             SevenZFile.builder().setSeekableByteChannel(channel).get().use { sevenZ ->
                 val archiveField = SevenZFile::class.java.getDeclaredField("archive")
                 archiveField.isAccessible = true
@@ -131,7 +175,7 @@ class ArchiveEngine(
             }
         }
 
-        private fun openRar(channel: HttpRandomAccessChannel): Archive = try {
+        private fun openRar(channel: SeekableByteChannel): Archive = try {
             RarSupport.open(channel)
         } catch (e: Exception) {
             // Keep RarException's classification (encrypted headers -> PASSWORD, etc.).
@@ -139,7 +183,7 @@ class ArchiveEngine(
                 Errors.kindOf(e), e.message ?: e.javaClass.simpleName, cause = e)
         }
 
-        private fun listRar(channel: HttpRandomAccessChannel): List<Pair<String, Long>> =
+        private fun listRar(channel: SeekableByteChannel): List<Pair<String, Long>> =
             openRar(channel).use { archive ->
                 archive.fileHeaders.filter { !it.isDirectory }
                     .map { it.fileName.replace('\\', '/') to it.fullUnpackSize }
@@ -148,11 +192,19 @@ class ArchiveEngine(
 
     private val cacheFile = File(cacheDir, "remote-archive-cache.bin")
 
+    /** Scan-progress reporting exists only on the single-link channel; multi-part reports via its own offsets. */
+    private fun stopReadingProgress(channel: SeekableByteChannel) {
+        (channel as? HttpRandomAccessChannel)?.reportProgress = false
+    }
+
     fun run() {
         cacheFile.parentFile?.mkdirs()
         if (cacheFile.exists()) cacheFile.delete()
-        HttpRandomAccessChannel(
-            url, cacheFile,
+        // Stale per-part caches from an earlier cancelled multi-part run must
+        // not leak into this one: the children reuse the same file names.
+        if (urls.size > 1) deletePartCaches(cacheDir, urls)
+        openChannel(
+            urls, cacheDir, cacheFile,
             headers = options.headers,
             connections = options.connections,
             avoidRateLimits = options.avoidRateLimits,
@@ -178,9 +230,10 @@ class ArchiveEngine(
                         channel.read(buf)
                         head.copyOf(buf.position())
                     }.getOrDefault(magic)
-                    if (Errors.looksLikeHtml(channel.contentType, head)) {
+                    val contentType = (channel as? HttpRandomAccessChannel)?.contentType
+                    if (Errors.looksLikeHtml(contentType, head)) {
                         callbacks.onError(Errors.notDirectMessage(
-                            "the server returned a web page (${channel.contentType ?: "HTML"})"))
+                            "the server returned a web page (${contentType ?: "HTML"})"))
                     } else {
                         callbacks.onError(
                             "Not a ZIP, 7z or RAR archive (magic ${magic.joinToString(" ") { "%02x".format(it) }})")
@@ -189,6 +242,7 @@ class ArchiveEngine(
             }
         }
         cacheFile.delete()
+        if (urls.size > 1) deletePartCaches(cacheDir, urls)
     }
 
     private fun wanted(name: String): Boolean {
@@ -204,11 +258,11 @@ class ArchiveEngine(
         Long.MAX_VALUE
     }
 
-    private fun extractZip(channel: HttpRandomAccessChannel) {
+    private fun extractZip(channel: SeekableByteChannel) {
         ZipFile.builder().setSeekableByteChannel(channel).get().use { zip ->
             // Collect first: central-directory metadata is cheap and lets us report the exact total.
             val entries = zip.entries.toList().filter { !it.isDirectory && wanted(it.name) }
-            channel.reportProgress = false
+            stopReadingProgress(channel)
             if (entries.isNotEmpty() && entries.all { it.size >= 0 }) {
                 callbacks.onTotals(entries.sumOf { it.size })
             }
@@ -238,7 +292,7 @@ class ArchiveEngine(
         }
     }
 
-    private fun extractSevenZ(channel: HttpRandomAccessChannel) {
+    private fun extractSevenZ(channel: SeekableByteChannel) {
         val sevenZ = try {
             SevenZFile.builder().setSeekableByteChannel(channel).get()
         } catch (e: Exception) {
@@ -246,7 +300,7 @@ class ArchiveEngine(
             return
         }
         sevenZ.use { archive ->
-            channel.reportProgress = false
+            stopReadingProgress(channel)
             // Header is already parsed: same reflection as listing, for an exact total.
             runCatching {
                 val archiveField = SevenZFile::class.java.getDeclaredField("archive")
@@ -310,7 +364,7 @@ class ArchiveEngine(
      * pure-Java loop above. Per-entry failures inside a folder are reported
      * like the legacy path.
      */
-    private fun extractSevenZNative(sevenZ: SevenZFile, channel: HttpRandomAccessChannel): Boolean {
+    private fun extractSevenZNative(sevenZ: SevenZFile, channel: SeekableByteChannel): Boolean {
         fun failNative(reason: String): Boolean { NativeLzma.lastFailure = reason; return false }
         val archive = reflectField(sevenZ, "archive") ?: return failNative("no-archive")
         if (reflectField(archive, "streamMap") == null) {
@@ -469,7 +523,7 @@ class ArchiveEngine(
 
     /** Reads a bounded range of the HTTP channel as a stream (single-threaded decode use). */
     private class BoundedChannelInputStream(
-        private val channel: HttpRandomAccessChannel, start: Long, size: Long,
+        private val channel: SeekableByteChannel, start: Long, size: Long,
     ) : InputStream() {
         private var remaining = size
         init { channel.position(start) }
@@ -501,7 +555,7 @@ class ArchiveEngine(
         }
     }
 
-    private fun extractRar(channel: HttpRandomAccessChannel) {
+    private fun extractRar(channel: SeekableByteChannel) {
         val archive = try {
             openRar(channel)
         } catch (e: Exception) {
@@ -509,7 +563,7 @@ class ArchiveEngine(
             return
         }
         archive.use { ar ->
-            channel.reportProgress = false
+            stopReadingProgress(channel)
             val files = ar.fileHeaders.filter {
                 !it.isDirectory && wanted(it.fileName.replace('\\', '/'))
             }
@@ -526,9 +580,12 @@ class ArchiveEngine(
                         ErrorKind.PASSWORD)
                     continue
                 }
-                if (hd.isSplitBefore || hd.isSplitAfter) {
+                // With every volume pasted, the channel reads as one
+                // concatenated archive and split files pass straight through;
+                // a lone volume can only fail honestly.
+                if (urls.size <= 1 && (hd.isSplitBefore || hd.isSplitAfter)) {
                     callbacks.onEntryFailed(name,
-                        "Multi-volume RAR: this file is split across volumes; a single link can't provide the other volumes",
+                        "Multi-volume RAR: this file is split across volumes; paste links to all volumes to download it",
                         ErrorKind.UNSUPPORTED)
                     continue
                 }

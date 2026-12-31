@@ -35,7 +35,12 @@ data class QueueJob(
     val error: String? = null,
     /** Per-file failures (most recent last, capped) — shown in the job card report. */
     val errors: List<EntryError> = emptyList(),
-)
+    /** All links of a multi-part set in playback order; empty = plain single [url]. */
+    val urls: List<String> = emptyList(),
+) {
+    /** The links to actually fetch: the part set, or just [url]. */
+    fun links(): List<String> = urls.ifEmpty { listOf(url) }
+}
 
 /** Shared queue state; the service drives it, the UI observes it. */
 object DownloadQueue {
@@ -61,14 +66,27 @@ object DownloadQueue {
         return withoutExt.ifBlank { "archive" }
     }
 
+    /** Display/folder name for a job's link set (base name when multi-part). */
+    fun archiveNameFor(urls: List<String>): String {
+        if (urls.size <= 1) return archiveName(urls.firstOrNull().orEmpty())
+        return MultiPart.baseNamePreservingCase(MultiPart.fileNameOf(urls.first()))
+            .ifBlank { "archive" }
+    }
+
     private fun update(id: Long, transform: (QueueJob) -> QueueJob) {
         _jobs.value = _jobs.value.map { if (it.id == id) transform(it) else it }
     }
 
-    fun add(url: String, selection: Set<String>? = null, headers: Map<String, String> = emptyMap()): Long = synchronized(lock) {
+    fun add(url: String, selection: Set<String>? = null, headers: Map<String, String> = emptyMap()): Long =
+        add(listOf(url), selection, headers)
+
+    fun add(urls: List<String>, selection: Set<String>? = null, headers: Map<String, String> = emptyMap()): Long = synchronized(lock) {
         val id = nextId++
         cancelFlags[id] = AtomicBoolean(false)
-        _jobs.value = _jobs.value + QueueJob(id, url, archiveName(url), selection, headers)
+        val first = urls.first()
+        _jobs.value = _jobs.value + QueueJob(
+            id, first, archiveNameFor(urls), selection, headers, urls = urls,
+        )
         id
     }
 
@@ -252,6 +270,12 @@ object DownloadQueue {
                 id = o.optLong("id"),
                 url = o.optString("url"),
                 archiveName = o.optString("archiveName"),
+                urls = buildList {
+                    val arrUrls = o.optJSONArray("urls")
+                    if (arrUrls != null) for (j in 0 until arrUrls.length()) {
+                        arrUrls.optString(j).takeIf { it.isNotBlank() }?.let { add(it) }
+                    }
+                },
                 status = status,
                 message = o.optString("message"),
                 filesTotal = o.optInt("filesTotal"),
@@ -288,6 +312,7 @@ object DownloadQueue {
             arr.put(org.json.JSONObject().apply {
                 put("id", job.id)
                 put("url", job.url)
+                put("urls", org.json.JSONArray(job.links()))
                 put("archiveName", job.archiveName)
                 put("status", job.status.name)
                 put("message", job.message)

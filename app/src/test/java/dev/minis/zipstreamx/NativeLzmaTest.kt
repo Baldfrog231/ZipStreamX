@@ -90,7 +90,7 @@ class NativeLzmaTest {
                 override fun isCancelled() = false
             }
             val engine = ArchiveEngine(
-                url = "http://127.0.0.1:$port/native-test.7z",
+                urls = listOf("http://127.0.0.1:$port/native-test.7z"),
                 cacheDir = cacheDir,
                 sinkFactory = { name, _ -> ByteArrayOutputStream().also { outputs[name] = it } },
                 callbacks = callbacks,

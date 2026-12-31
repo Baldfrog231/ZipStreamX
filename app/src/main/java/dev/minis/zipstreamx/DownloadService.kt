@@ -150,7 +150,7 @@ class DownloadService : Service() {
         )
         try {
             val engine = ArchiveEngine(
-                url = job.url,
+                urls = job.links(),
                 cacheDir = cacheDir,
                 sinkFactory = { name, size ->
                     if (Prefs.skipExisting && MediaStoreSink.exists(this@DownloadService, job.archiveName, name, size)) {

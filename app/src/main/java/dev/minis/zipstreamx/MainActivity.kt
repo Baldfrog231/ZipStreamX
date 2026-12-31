@@ -110,7 +110,7 @@ class MainActivity : AppCompatActivity() {
             intent.getStringExtra("cookie")?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
             intent.getStringExtra("user_agent")?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
         }
-        if (Prefs.chooseFiles) chooseThenEnqueue(listOf(url), headers) else enqueue(url, headers = headers)
+        if (Prefs.chooseFiles) chooseThenEnqueue(listOf(listOf(url)), headers) else enqueue(listOf(url), headers = headers)
     }
 
     /** Reading card (below the queue): shown only while a job scans its archive headers/probe. */
@@ -188,8 +188,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addToQueue() {
+        // ABDM-style: paste any number of links at once — one per line or
+        // space-separated. Links belonging to one multi-part archive are
+        // grouped into a single job; everything else stays its own job.
         val urls = binding.linksInput.text?.toString().orEmpty()
-            .lines().map { it.trim() }
+            .split(Regex("\\s+")).map { it.trim() }
             .filter { it.startsWith("http://") || it.startsWith("https://") }
             .distinct()
         if (urls.isEmpty()) {
@@ -201,23 +204,30 @@ class MainActivity : AppCompatActivity() {
             return
         }
         binding.linksInput.setText("")
-        if (Prefs.chooseFiles) chooseThenEnqueue(urls) else urls.forEach { enqueue(it) }
+        val groups = MultiPart.group(urls)
+        groups.filter { it.size > 1 }.forEach {
+            Toast.makeText(
+                this,
+                "Multi-part archive detected: ${it.size} links treated as one archive",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        if (Prefs.chooseFiles) chooseThenEnqueue(groups) else groups.forEach { enqueue(it) }
     }
 
-    private fun enqueue(url: String, selection: Set<String>? = null, headers: Map<String, String> = emptyMap()) {
-        val id = DownloadQueue.add(url, selection, headers)
+    private fun enqueue(urls: List<String>, selection: Set<String>? = null, headers: Map<String, String> = emptyMap()) {
+        val id = DownloadQueue.add(urls, selection, headers)
         if (!DownloadService.kick(this)) {
             // Blocked background start: fail visibly instead of stranding a QUEUED job.
             DownloadQueue.finish(id, JobStatus.FAILED, "Failed", "Couldn't start the download service — tap retry")
         }
     }
 
-    private fun chooseThenEnqueue(urls: List<String>, headers: Map<String, String> = emptyMap()) {
+    private fun chooseThenEnqueue(groups: List<List<String>>, headers: Map<String, String> = emptyMap()) {
         lifecycleScope.launch {
-            for (url in urls) {
-                val name = DownloadQueue.archiveName(url)
-                val fileName = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
-                    .ifBlank { name }
+            for (urls in groups) {
+                val name = DownloadQueue.archiveNameFor(urls)
+                val fileName = MultiPart.fileNameOf(urls.first()).ifBlank { name }
                 Toast.makeText(
                     this@MainActivity,
                     "Reading file list of $fileName…",
@@ -225,7 +235,7 @@ class MainActivity : AppCompatActivity() {
                 ).show()
                 binding.freeSpace.text = "Reading file list of $fileName…"
                 val entries = withContext(Dispatchers.IO) {
-                    ArchiveEngine.listEntries(url, cacheDir, Prefs.parseHeaders() + headers, Prefs.parallelConnections) { done, total ->
+                    ArchiveEngine.listEntries(urls, cacheDir, Prefs.parseHeaders() + headers, Prefs.parallelConnections) { done, total ->
                         binding.freeSpace.post {
                             binding.freeSpace.text =
                                 "Reading file list… ${Formatter.formatFileSize(this@MainActivity, done)} / ${Formatter.formatFileSize(this@MainActivity, total)}"
@@ -235,11 +245,11 @@ class MainActivity : AppCompatActivity() {
                 updateFreeSpace()
                 if (entries.isNullOrEmpty()) {
                     // Unreadable or encrypted index: keep every file.
-                    enqueue(url, headers = headers)
+                    enqueue(urls, headers = headers)
                     continue
                 }
                 val chosen = pickEntries(name, entries)
-                if (chosen != null) enqueue(url, chosen, headers)
+                if (chosen != null) enqueue(urls, chosen, headers)
             }
         }
     }
